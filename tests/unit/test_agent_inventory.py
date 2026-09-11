@@ -1,0 +1,369 @@
+from unittest import TestCase, mock
+
+from router_distribution import agent_inventory
+from router_distribution.exceptions import L3AgentUnknownState
+
+
+@mock.patch('router_distribution.agent_inventory.Connection')
+@mock.patch('router_distribution.agent_inventory.get_router_usage')
+@mock.patch('router_distribution.agent_inventory.AgentInventory.sort_inventory')
+class TestInitAgentInventory(TestCase):
+
+    def test_init_inventory(self, sort_mock, usage_mock, connection_mock):
+
+        usage_mock.side_effect = [5, 10, 5, 10, 5, 10, 5, 10, 5]
+
+        agent1_mock = mock.MagicMock()
+        agent2_mock = mock.MagicMock()
+        agent3_mock = mock.MagicMock()
+        agent4_mock = mock.MagicMock()
+        agent1_mock.id = "11111111-1111-1111-1111-111111111111"
+        agent2_mock.id = "22222222-2222-2222-2222-222222222222"
+        agent3_mock.id = "33333333-3333-3333-3333-333333333333"
+        agent4_mock.id = "44444444-4444-4444-4444-444444444444"
+        agent1_mock.host = "host1"
+        agent2_mock.host = "host2"
+        agent3_mock.host = "host3"
+        agent4_mock.host = "host4"
+
+        agent_list_mock = [agent1_mock, agent2_mock, agent3_mock, agent4_mock]
+
+        router1_mock = mock.MagicMock()
+        router2_mock = mock.MagicMock()
+        router3_mock = mock.MagicMock()
+        router4_mock = mock.MagicMock()
+        router5_mock = mock.MagicMock()
+        router6_mock = mock.MagicMock()
+        router7_mock = mock.MagicMock()
+        router8_mock = mock.MagicMock()
+        router9_mock = mock.MagicMock()
+        router1_mock.id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        router2_mock.id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        router3_mock.id = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+        router4_mock.id = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+        router5_mock.id = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
+        router6_mock.id = "ffffffff-ffff-ffff-ffff-ffffffffffff"
+        router7_mock.id = "gggggggg-gggg-gggg-gggg-gggggggggggg"
+        router8_mock.id = "hhhhhhhh-hhhh-hhhh-hhhh-hhhhhhhhhhhh"
+        router9_mock.id = "iiiiiiii-iiii-iiii-iiii-iiiiiiiiiiii"
+
+        router_list_mock = [router1_mock, router2_mock, router3_mock, router4_mock,
+                            router5_mock, router6_mock, router7_mock, router8_mock, router9_mock]
+
+        router_l3_agent_list_mock = []
+        for i in range(1, 10):
+            router_l3_agent1_mock = mock.MagicMock()
+            router_l3_agent2_mock = mock.MagicMock()
+            if i % 2 != 0:
+                router_l3_agent1_mock.id = "11111111-1111-1111-1111-111111111111"
+                router_l3_agent1_mock.ha_state = "active"
+                router_l3_agent2_mock.id = "22222222-2222-2222-2222-222222222222"
+                router_l3_agent2_mock.ha_state = "standby"
+            else:
+                router_l3_agent1_mock.id = "33333333-3333-3333-3333-333333333333"
+                router_l3_agent1_mock.ha_state = "active"
+                router_l3_agent2_mock.id = "44444444-4444-4444-4444-444444444444"
+                router_l3_agent2_mock.ha_state = "standby"
+            router_l3_agent_list_mock.append(
+                [router_l3_agent1_mock, router_l3_agent2_mock])
+
+        connection_mock.network.agents.return_value = agent_list_mock
+        connection_mock.network.routers.return_value = router_list_mock
+        connection_mock.network.routers_hosting_l3_agents.side_effect = router_l3_agent_list_mock
+
+        inventory = agent_inventory.AgentInventory(connection_mock)
+
+        connection_mock.network.agents.asset_called_once_with(
+            agent_type="l3 agent")
+        connection_mock.network.routers.asset_called_once_with(is_ha=True)
+
+        router_l3_agent_calls = [mock.call(router)
+                                 for router in router_list_mock]
+        connection_mock.network.routers_hosting_l3_agents.assert_has_calls(
+            router_l3_agent_calls)
+        sort_mock.asset_called_once()
+
+        target_inventory = {
+            agent1_mock.id: {
+                'active_routers': {
+                    router1_mock.id: 5,
+                    router3_mock.id: 5,
+                    router5_mock.id: 5,
+                    router7_mock.id: 5,
+                    router9_mock.id: 5,
+                },
+                'standby_routers': [],
+                'host': agent1_mock.host,
+                'usage': 25,
+            },
+            agent2_mock.id: {
+                'active_routers': {},
+                'standby_routers': [
+                    router1_mock.id,
+                    router3_mock.id,
+                    router5_mock.id,
+                    router7_mock.id,
+                    router9_mock.id,
+                ],
+                'host': agent2_mock.host,
+                'usage': 0,
+            },
+            agent3_mock.id: {
+                'active_routers': {
+                    router2_mock.id: 10,
+                    router4_mock.id: 10,
+                    router6_mock.id: 10,
+                    router8_mock.id: 10,
+                },
+                'standby_routers': [],
+                'host': agent3_mock.host,
+                'usage': 40,
+            },
+            agent4_mock.id: {
+                'active_routers': {},
+                'standby_routers': [
+                    router2_mock.id,
+                    router4_mock.id,
+                    router6_mock.id,
+                    router8_mock.id,
+                ],
+                'host': agent4_mock.host,
+                'usage': 0,
+            },
+        }
+
+        self.assertEqual(inventory._inventory, target_inventory)
+
+    def test_init_inventory_raise_unknown_state(self, _, __, connection_mock):
+
+        agent1_mock = mock.MagicMock()
+        agent1_mock.id = "11111111-1111-1111-1111-111111111111"
+        agent1_mock.host = "host1"
+        agent_list_mock = [agent1_mock]
+
+        router1_mock = mock.MagicMock()
+        router1_mock.id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        router_list_mock = [router1_mock]
+
+        router_l3_agent1_mock = mock.MagicMock()
+        router_l3_agent1_mock.id = "11111111-1111-1111-1111-111111111111"
+        router_l3_agent1_mock.ha_state = "unknown"
+        router_l3_agent_list_mock = [router_l3_agent1_mock]
+
+        connection_mock.network.agents.return_value = agent_list_mock
+        connection_mock.network.routers.return_value = router_list_mock
+        connection_mock.network.routers_hosting_l3_agents.return_value = router_l3_agent_list_mock
+
+        with self.assertRaises(L3AgentUnknownState):
+            agent_inventory.AgentInventory(connection_mock)
+
+    def test_inventory_str(self, _, usage_mock, connection_mock):
+
+        usage_mock.return_value = 5
+        agent1_mock = mock.MagicMock()
+        agent1_mock.id = "11111111-1111-1111-1111-111111111111"
+        agent1_mock.host = "host1"
+        agent_list_mock = [agent1_mock]
+
+        router1_mock = mock.MagicMock()
+        router1_mock.id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        router_list_mock = [router1_mock]
+
+        router_l3_agent1_mock = mock.MagicMock()
+        router_l3_agent1_mock.id = "11111111-1111-1111-1111-111111111111"
+        router_l3_agent1_mock.ha_state = "active"
+        router_l3_agent_list_mock = [router_l3_agent1_mock]
+
+        connection_mock.network.agents.return_value = agent_list_mock
+        connection_mock.network.routers.return_value = router_list_mock
+        connection_mock.network.routers_hosting_l3_agents.return_value = router_l3_agent_list_mock
+
+        inventory = agent_inventory.AgentInventory(connection_mock)
+
+        expected_str = "".join(
+            f"On {
+                agent1_mock.host} ({agent1_mock.id}) we got 1 active routers "
+            f"and 0 standby routers! The usage is 5.00\n")
+
+        self.assertEqual(str(inventory), expected_str)
+
+    def test_get_inventory(self, _, __, connection_mock):
+        inventory = agent_inventory.AgentInventory(connection_mock)
+        self.assertEqual(inventory._inventory, inventory.inventory)
+
+
+class TestAgentInventoryOperations(TestCase):
+    @mock.patch('router_distribution.agent_inventory.Connection')
+    @mock.patch('router_distribution.agent_inventory.get_router_usage')
+    @mock.patch('router_distribution.agent_inventory.AgentInventory.sort_inventory')
+    def setUp(self, sort_mock, usage_mock, connection_mock):
+
+        usage_mock.side_effect = [5, 10, 1, 2, 12, 14, 6, 7, 3]
+        agent1_mock = mock.MagicMock()
+        agent2_mock = mock.MagicMock()
+        agent3_mock = mock.MagicMock()
+        agent4_mock = mock.MagicMock()
+        agent1_mock.id = "11111111-1111-1111-1111-111111111111"
+        agent2_mock.id = "22222222-2222-2222-2222-222222222222"
+        agent3_mock.id = "33333333-3333-3333-3333-333333333333"
+        agent4_mock.id = "44444444-4444-4444-4444-444444444444"
+        agent1_mock.host = "host1"
+        agent2_mock.host = "host2"
+        agent3_mock.host = "host3"
+        agent4_mock.host = "host4"
+
+        agent_list_mock = [agent1_mock, agent2_mock, agent3_mock, agent4_mock]
+
+        router1_mock = mock.MagicMock()
+        router2_mock = mock.MagicMock()
+        router3_mock = mock.MagicMock()
+        router4_mock = mock.MagicMock()
+        router5_mock = mock.MagicMock()
+        router6_mock = mock.MagicMock()
+        router7_mock = mock.MagicMock()
+        router8_mock = mock.MagicMock()
+        router9_mock = mock.MagicMock()
+        router1_mock.id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        router2_mock.id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        router3_mock.id = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+        router4_mock.id = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+        router5_mock.id = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
+        router6_mock.id = "ffffffff-ffff-ffff-ffff-ffffffffffff"
+        router7_mock.id = "gggggggg-gggg-gggg-gggg-gggggggggggg"
+        router8_mock.id = "hhhhhhhh-hhhh-hhhh-hhhh-hhhhhhhhhhhh"
+        router9_mock.id = "iiiiiiii-iiii-iiii-iiii-iiiiiiiiiiii"
+
+        router_list_mock = [router1_mock, router2_mock, router3_mock, router4_mock,
+                            router5_mock, router6_mock, router7_mock, router8_mock, router9_mock]
+
+        router_l3_agent_list_mock = []
+        for i in range(1, 10):
+            router_l3_agent1_mock = mock.MagicMock()
+            router_l3_agent2_mock = mock.MagicMock()
+            if i % 2 != 0:
+                router_l3_agent1_mock.id = "11111111-1111-1111-1111-111111111111"
+                router_l3_agent1_mock.ha_state = "active"
+                router_l3_agent2_mock.id = "22222222-2222-2222-2222-222222222222"
+                router_l3_agent2_mock.ha_state = "standby"
+            else:
+                router_l3_agent1_mock.id = "33333333-3333-3333-3333-333333333333"
+                router_l3_agent1_mock.ha_state = "active"
+                router_l3_agent2_mock.id = "44444444-4444-4444-4444-444444444444"
+                router_l3_agent2_mock.ha_state = "standby"
+            router_l3_agent_list_mock.append(
+                [router_l3_agent1_mock, router_l3_agent2_mock])
+
+        connection_mock.network.agents.return_value = agent_list_mock
+        connection_mock.network.routers.return_value = router_list_mock
+        connection_mock.network.routers_hosting_l3_agents.side_effect = router_l3_agent_list_mock
+        self.inventory = agent_inventory.AgentInventory(connection_mock)
+        self.target_inventory = {
+            agent1_mock.id: {
+                'active_routers': {
+                    router3_mock.id: 1,
+                    router9_mock.id: 3,
+                    router1_mock.id: 5,
+                    router7_mock.id: 6,
+                    router5_mock.id: 12,
+                },
+                'standby_routers': [],
+                'host': agent1_mock.host,
+                'usage': 27,
+            },
+            agent2_mock.id: {
+                'active_routers': {},
+                'standby_routers': [
+                    router1_mock.id,
+                    router3_mock.id,
+                    router5_mock.id,
+                    router7_mock.id,
+                    router9_mock.id,
+                ],
+                'host': agent2_mock.host,
+                'usage': 0,
+            },
+            agent3_mock.id: {
+                'active_routers': {
+                    router4_mock.id: 2,
+                    router8_mock.id: 7,
+                    router2_mock.id: 10,
+                    router6_mock.id: 14,
+                },
+                'standby_routers': [],
+                'host': agent3_mock.host,
+                'usage': 33,
+            },
+            agent4_mock.id: {
+                'active_routers': {},
+                'standby_routers': [
+                    router2_mock.id,
+                    router4_mock.id,
+                    router6_mock.id,
+                    router8_mock.id,
+                ],
+                'host': agent4_mock.host,
+                'usage': 0,
+            },
+        }
+
+    @mock.patch('router_distribution.agent_inventory.AgentInventory.move_active_router')
+    @mock.patch('router_distribution.agent_inventory.AgentInventory.move_standby_router')
+    def test_move_router(self, move_standby_mock, move_active_mock):
+
+        router = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        active_agent = "11111111-1111-1111-1111-111111111111"
+        standby_agent = ["33333333-3333-3333-3333-333333333333",
+                         "44444444-4444-4444-4444-444444444444"]
+
+        self.inventory.move_router(router, active_agent, standby_agent)
+        move_active_mock.assert_called_once_with(
+            router, active_agent)
+        move_standby_mock.assert_called_once_with(
+            router, active_agent, standby_agent)
+
+    @mock.patch('router_distribution.agent_inventory.get_router_usage')
+    def test_move_active_router(self, usage_mock):
+
+        usage_mock.return_value = 5
+        router = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        active_agent = "22222222-2222-2222-2222-222222222222"
+        previous_active_agent = "11111111-1111-1111-1111-111111111111"
+
+        self.inventory.move_active_router(router, active_agent)
+        usage_mock.assert_called_with(router)
+
+        self.target_inventory[previous_active_agent]['active_routers'].pop(
+            router)
+        self.target_inventory[previous_active_agent]['usage'] -= usage_mock.return_value
+        self.target_inventory[active_agent]['active_routers'][router] = usage_mock.return_value
+        self.target_inventory[active_agent]['usage'] += usage_mock.return_value
+
+        self.assertEqual(self.inventory.inventory, self.target_inventory)
+
+    def test_move_standby_router(self):
+
+        router = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        active_agent = "11111111-1111-1111-1111-111111111111"
+        standby_agent = {"33333333-3333-3333-3333-333333333333",
+                         "44444444-4444-4444-4444-444444444444"}
+        previous_standby_agent = "22222222-2222-2222-2222-222222222222"
+
+        self.inventory.move_standby_router(router, active_agent, standby_agent)
+
+        self.target_inventory[previous_standby_agent]['standby_routers'].remove(
+            router)
+        for agent in standby_agent:
+            self.target_inventory[agent]['standby_routers'].append(router)
+        self.assertEqual(self.inventory.inventory, self.target_inventory)
+
+    def test_sort_inventory(self):
+
+        for agent in self.inventory.inventory.keys():
+            if self.inventory.inventory[agent]['active_routers']:
+                self.assertFalse(list(self.inventory.inventory[agent]['active_routers'].items())
+                                 == list(self.target_inventory[agent]['active_routers'].items()))
+        self.inventory.sort_inventory()
+        for agent in self.inventory.inventory.keys():
+            if self.inventory.inventory[agent]['active_routers']:
+                self.assertTrue(list(self.inventory.inventory[agent]['active_routers'].items())
+                                == list(self.target_inventory[agent]['active_routers'].items()))

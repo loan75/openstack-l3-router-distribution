@@ -1,0 +1,48 @@
+from unittest import TestCase
+
+from router_distribution import exceptions
+
+
+class TestException(TestCase):
+    def setUp(self):
+        self.message = "mayday"
+
+    def _do_raise_l3(self, message):
+        raise exceptions.L3AgentUnknownState(message)
+
+    def _do_raise_no_target(self, message):
+        raise exceptions.NoTargetEvacuationFound(message)
+
+    def _do_raise_no_active_agent(self, message):
+        raise exceptions.NoActiveAgentFound(message)
+
+    def _do_raise_router_migration_error(self, message):
+        raise exceptions.RouterMigrationError(message)
+
+    def _do_raise_agent_inventory_error(self, message):
+        raise exceptions.AgentInventoryError(message)
+
+    def test_l3_agent_unknown_state(self):
+        with self.assertRaises(exceptions.L3AgentUnknownState) as exc:
+            self._do_raise_l3(self.message)
+        self.assertEqual(exc.exception.args[0], self.message)
+
+    def test_no_target_evacuation_found(self):
+        with self.assertRaises(exceptions.NoTargetEvacuationFound) as exc:
+            self._do_raise_no_target(self.message)
+        self.assertEqual(exc.exception.args[0], self.message)
+
+    def test_no_active_agent_found(self):
+        with self.assertRaises(exceptions.NoActiveAgentFound) as exc:
+            self._do_raise_no_active_agent(self.message)
+        self.assertEqual(exc.exception.args[0], self.message)
+
+    def test_router_migration_error(self):
+        with self.assertRaises(exceptions.RouterMigrationError) as exc:
+            self._do_raise_router_migration_error(self.message)
+        self.assertEqual(exc.exception.args[0], self.message)
+
+    def test_agent_inventory_error(self):
+        with self.assertRaises(exceptions.AgentInventoryError) as exc:
+            self._do_raise_agent_inventory_error(self.message)
+        self.assertEqual(exc.exception.args[0], self.message)
