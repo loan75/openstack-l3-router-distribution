@@ -19,8 +19,8 @@ class TestMain(TestCase):
             __main__.main([])
         self.assertEqual(cm.exception.code, 2)
         self.assertTrue(
-            f"error: the following arguments are required: -d/--agents-to-distribute, "
-            f"-a/--active-agents, -s/--standby-agents" in f.getvalue())
+            "error: the following arguments are required: -d/--agents-to-distribute, "
+            "-a/--active-agents, -s/--standby-agents" in f.getvalue())
 
     def test_main_wrong_arg_format(self, _, __, regex_mock, distribution_mock):
         f = io.StringIO()

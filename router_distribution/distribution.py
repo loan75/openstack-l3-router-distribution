@@ -5,8 +5,11 @@ from openstack.connection import Connection
 from router_distribution import _log
 from router_distribution.agent_inventory import AgentInventory
 from router_distribution.exceptions import NoActiveAgentAvailable, NoTargetEvacuationFound
-from router_distribution.router_migrator import (DEFAULT_POLL_INTERVAL_SECONDS, DEFAULT_POLL_TIMEOUT_SECONDS,
-                                                 RouterMigrator)
+from router_distribution.router_migrator import (
+    DEFAULT_POLL_INTERVAL_SECONDS,
+    DEFAULT_POLL_TIMEOUT_SECONDS,
+    RouterMigrator,
+)
 from router_distribution.utils import get_router_usage
 
 
@@ -285,12 +288,12 @@ class RouterDistribution:
                         not [value for value in self._excluded_routers if value in (
                             i[1].active_routers)]],
                         key=lambda item: len(item[1].active_routers))[0]
-                except ValueError:
+                except ValueError as error:
                     raise NoTargetEvacuationFound(
                         f"There is no agent available to migrate and isolate the overloaded router {router}! "
                         f"The reason is that all target_active_agent {self._target_active_agents} "
                         f"already contain either an overloaded router or a router that is in the excluded list."
-                    )
+                    ) from error
                 self._logger.info(
                     "The router %s have an overload usage. He will be isolated on agent %s!",
                     router, inventory[agent_with_few_router].host)

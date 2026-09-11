@@ -5,8 +5,8 @@ import typing as ty
 
 def setup_logging(
     name: str,
-    handlers: ty.Optional[ty.List[logging.Handler]] = None,
-    level: ty.Optional[int] = None,
+    handlers: list[logging.Handler] | None = None,
+    level: int | None = None,
 ) -> logging.Logger:
     """Set up logging for a named logger.
     Gets and initializes a named logger, ensuring it at least has a
@@ -33,11 +33,11 @@ def setup_logging(
 
 def enable_logging(
     debug: bool = False,
-    path: ty.Optional[str] = None,
-    stream: ty.Optional[ty.TextIO] = None,
+    path: str | None = None,
+    stream: ty.TextIO | None = None,
     format_stream: bool = False,
     format_template: str = "%(asctime)s %(levelname)s: %(name)s %(message)s",
-    handlers: ty.Optional[ty.List[logging.Handler]] = None,
+    handlers: list[logging.Handler] | None = None,
 ) -> None:
     """Enable logging output.
     Helper function to enable logging. This function is available for
@@ -63,10 +63,7 @@ def enable_logging(
     if not stream and not path:
         stream = sys.stderr
 
-    if debug:
-        level = logging.DEBUG
-    else:
-        level = logging.INFO
+    level = logging.DEBUG if debug else logging.INFO
 
     formatter = logging.Formatter(format_template)
 

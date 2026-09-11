@@ -2,7 +2,7 @@ from unittest import TestCase, mock
 
 from router_distribution import distribution
 from router_distribution.agent_inventory import L3AgentSnapshot
-from router_distribution.exceptions import NoActiveAgentAvailable, NoTargetEvacuationFound
+from router_distribution.exceptions import NoActiveAgentAvailable
 
 
 @mock.patch('router_distribution.distribution._log')
@@ -815,7 +815,7 @@ class TestDistributionOperations(TestCase):
 
         exception_mock.side_effect = Exception
 
-        with self.assertRaises(Exception):
+        with self.assertRaises(Exception):  # noqa: B017 - verifying propagation, not a specific exception type
             self.router_distribution.isolate_overloaded_routers()
 
     def test_pop_routers_to_distribute(self):

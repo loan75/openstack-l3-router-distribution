@@ -18,15 +18,23 @@ build-backend = "poetry.core.masonry.api"
 
 [dependency-groups]
 dev = [
-    "isort (>=9.0.1,<10.0.0)",
-    "pycodestyle (>=2.14.0,<3.0.0)",
+    "ruff (>=0.16.0,<0.17.0)",
     "coverage (>=7.16.0,<8.0.0)",
     "pytest-cov (>=7.1.0,<8.0.0)",
     "pre-commit (>=4.6.2,<5.0.0)"
 ]
 
-[tool.isort]
-line_length = 120
+[tool.ruff]
+line-length = 120
+target-version = "py314"
+
+[tool.ruff.lint]
+# E/W: pycodestyle, F: pyflakes, I: import sorting, UP: modernize syntax for the target version,
+# B: bugbear (common bug patterns), C4: comprehension cleanups, SIM: simplification suggestions.
+select = ["E", "W", "F", "I", "UP", "B", "C4", "SIM"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["router_distribution"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

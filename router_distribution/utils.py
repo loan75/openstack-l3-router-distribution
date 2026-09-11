@@ -66,12 +66,12 @@ def load_router_weights(
     try:
         content = Path(path).read_text()
     except OSError as error:
-        raise ArgumentTypeError(f"Cannot read weights file {path}: {error}")
+        raise ArgumentTypeError(f"Cannot read weights file {path}: {error}") from error
 
     try:
         data = json.loads(content)
     except json.JSONDecodeError as error:
-        raise ArgumentTypeError(f"Weights file {path} is not valid JSON: {error}")
+        raise ArgumentTypeError(f"Weights file {path} is not valid JSON: {error}") from error
 
     if not isinstance(data, dict) or not all(isinstance(value, (int, float)) for value in data.values()):
         raise ArgumentTypeError(

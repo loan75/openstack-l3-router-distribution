@@ -26,8 +26,6 @@ class TestLog(TestCase):
     @mock.patch('router_distribution._log.sys')
     @mock.patch('router_distribution._log.setup_logging')
     def test_enable_logging_default(self, setup_mock, sys_mock, logging_mock):
-        logging_mock.INFO
-
         _log.enable_logging()
         logging_mock.Formatter.assert_called_once_with(
             "%(asctime)s %(levelname)s: %(name)s %(message)s")

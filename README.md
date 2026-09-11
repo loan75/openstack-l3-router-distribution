@@ -1,5 +1,6 @@
 # Openstack router distribution
 
+[![CI](https://github.com/loan75/openstack-l3-router-distribution/actions/workflows/ci.yml/badge.svg)](https://github.com/loan75/openstack-l3-router-distribution/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
 This script will distribute the load of the routers in HA mode on your l3 agent!
@@ -83,6 +84,17 @@ This tool moves production Openstack routers between L3 agents. Always run with 
 default) first to review the planned moves before passing `--no-dry-run`, and test against a
 non-production environment before trusting it against production. It is provided "as is", without
 warranty of any kind - see [LICENSE](LICENSE).
+
+## Development
+
+```
+poetry install --with dev
+poetry run pytest --cov=router_distribution --cov-fail-under=90
+poetry run ruff check .
+```
+
+`pre-commit install` sets up local git hooks that run the same `ruff` checks before each commit -
+the same checks CI runs on every push and pull request, so failures show up locally first.
 
 ## Contributing
 

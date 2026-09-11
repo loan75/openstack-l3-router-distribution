@@ -366,12 +366,12 @@ class TestAgentInventoryOperations(TestCase):
 
     def test_sort_inventory(self):
 
-        for agent in self.inventory.inventory.keys():
+        for agent in self.inventory.inventory:
             if self.inventory.inventory[agent].active_routers:
                 self.assertFalse(list(self.inventory.inventory[agent].active_routers.items())
                                  == list(self.target_inventory[agent].active_routers.items()))
         self.inventory.sort_inventory()
-        for agent in self.inventory.inventory.keys():
+        for agent in self.inventory.inventory:
             if self.inventory.inventory[agent].active_routers:
                 self.assertTrue(list(self.inventory.inventory[agent].active_routers.items())
                                 == list(self.target_inventory[agent].active_routers.items()))
