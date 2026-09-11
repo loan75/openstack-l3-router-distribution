@@ -1,7 +1,10 @@
-# Dict of routers with their corresponding weights.
-# The weight is used to determine the distribution of traffic among routers.
-# A higher weight means more traffic will be directed to that router.
-ROUTER_WEIGHT = {}
+# Fallback values baked into the installed package.
+#
+# These are only used when the equivalent CLI option is not provided
+# (--weights-file, --excluded-routers). Prefer the CLI options for anything
+# deployment-specific: they let operators configure the tool without forking
+# or patching this source file.
 
-# List of routers that you do not want to move.
-EXCLUDED_ROUTERS = set()
+# UUIDs of routers that must never be moved, regardless of which agents they
+# are hosted on. Merged with any UUIDs passed via --excluded-routers.
+DEFAULT_EXCLUDED_ROUTERS: set[str] = set()

@@ -21,6 +21,13 @@ class NoTargetEvacuationFound(RouterException):
         super().__init__(message)
 
 
+class NoActiveAgentAvailable(RouterException):
+    """No target active Openstack L3 agent is left to host a router that still needs to be distributed."""
+
+    def __init__(self, message=None):
+        super().__init__(message)
+
+
 class NoActiveAgentFound(RouterException):
     """A router has no alive active Openstack L3 agent."""
 

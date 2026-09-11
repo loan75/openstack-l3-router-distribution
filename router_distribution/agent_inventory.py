@@ -1,3 +1,5 @@
+from dataclasses import dataclass, field
+
 from openstack.connection import Connection
 from openstack.exceptions import SDKException
 
@@ -5,106 +7,66 @@ from router_distribution.exceptions import AgentInventoryError, L3AgentUnknownSt
 from router_distribution.utils import get_router_usage
 
 
+@dataclass
+class L3AgentSnapshot:
+    """Snapshot of one Openstack L3 agent and the Openstack routers it hosts.
+
+    Attributes:
+        host (str): hostname of the Openstack L3 agent.
+        active_routers (dict[str, float]): mapping of router UUID to its usage weight,
+            for every router this agent currently hosts as active.
+        standby_routers (list[str]): UUIDs of the routers this agent currently hosts as standby.
+        usage (float): sum of the usage weight of every active router on this agent.
+    """
+    host: str
+    active_routers: dict[str, float] = field(default_factory=dict)
+    standby_routers: list[str] = field(default_factory=list)
+    usage: float = 0.0
+
+
 class AgentInventory:
-    """The purpose of this class it to create and maintain an inventory of all Openstack L3 agents
-    and all the routers that they hosts.
+    """The purpose of this class is to build and maintain an in-memory snapshot of every
+    Openstack L3 agent and the Openstack routers they host, so that the distribution
+    algorithm can plan moves without re-querying the Openstack API after every decision.
     """
 
     def __init__(
         self,
-        conn: Connection
+        conn: Connection,
+        router_weights: dict[str, float] | None = None,
     ):
-        """Prepare the class to contain the inventory of all the Openstack L3 agents and how Openstack routers
-        are hosted on them.
+        """Build the inventory of every Openstack L3 agent and how Openstack routers
+        are currently hosted on them.
 
         Args:
             conn (Connection):  It is the primary interface to the Python Openstack SDK.
                 It maintains a context for a connection to a region of a cloud provider.
-
-        Attributes:
-            _inventory (dict): A dict of dict that contain informations about all Openstack L3 agents
-                and hosted Openstack routers. Here two examples of an inventory that contain 2 openstack L3 agents.
-                On each agent we got 2 active routers and 2 standby router. The first with explanation of each
-                variable and the second that contain a real world example with real values:
-
-                dict{
-                    'openstack_l3agent_uuid_1': dict{
-                        'active_routers': dict{
-                            'router_uuid_1':'usage_router_1',
-                            'router_uuid_2':'usage_router_2',
-                        },
-                        'standby_routers': [
-                            'router_uuid_3',
-                            'router_uuid_4',
-                        ],
-                        'host': 'openstack_l3agent_hostname_1',
-                        'usage': 'sum_active_routers_usage',
-                    },
-                    'openstack_l3agent_uuid_2': dict{
-                        'active_routers': dict{
-                            'router_uuid_3':'usage_router_3',
-                            'router_uuid_4':'usage_router_4',
-                        },
-                        'standby_routers': [
-                            'router_uuid_1',
-                            'router_uuid_2',
-                        ],
-                        'host': 'openstack_l3agent_hostname_2',
-                        'usage': 'sum_active_routers_usage',
-                    },
-                }
-
-
-                dict{
-                    '407999c8-692e-4923-879a-a610c891ac13': dict{
-                        'active_routers': dict{
-                            'f8e4ee12-e8c8-4d15-8c2b-70acf9b2d6fb': 10,
-                            'e320908a-b48a-456f-b91c-f7f6d0b9d758': 50,
-                        },
-                        'standby_routers': [
-                            '5e15060e-9479-40ce-91b1-f3bc1fde07da',
-                            '39363a42-d190-43c7-9858-93881e9b09d1',
-                        ],
-                        'host': 'network-node-01',
-                        'usage': 60,
-                    },
-                    '3c40d2a0-a93a-41cc-9814-bffce4c4ae59': dict{
-                        'active_routers': dict{
-                            '5e15060e-9479-40ce-91b1-f3bc1fde07da': 100,
-                            '39363a42-d190-43c7-9858-93881e9b09d1': 33,
-                        },
-                        'standby_routers': [
-                            'f8e4ee12-e8c8-4d15-8c2b-70acf9b2d6fb',
-                            'e320908a-b48a-456f-b91c-f7f6d0b9d758',
-                        ],
-                        'host': 'network-node-02',
-                        'usage': 133,
-                    },
-                }
+            router_weights (dict[str, float], optional): mapping of Openstack router UUID
+                to its usage weight, used to compute each agent's load. Routers not present
+                in the mapping fall back to the mean of the configured weights (see
+                :func:`router_distribution.utils.get_router_usage`).
 
         Raises:
-            L3AgentUnknownState: Unknown ha_state on an Openstack L3 agent (it should be either active
-                or standby).
+            L3AgentUnknownState: Unknown ha_state on an Openstack L3 agent (it should be either
+                active or standby).
             AgentInventoryError: Building the inventory failed because of an Openstack SDK error.
         """
-        self._inventory = dict()
+        self._router_weights = router_weights or {}
+        self._inventory: dict[str, L3AgentSnapshot] = {}
 
         try:
-            # Init the inventory dict
             for agent in conn.network.agents(agent_type="l3 agent"):
-                self._inventory[agent.id] = {
-                    'active_routers': {}, 'standby_routers': [], 'host': agent.host, 'usage': 0}
+                self._inventory[agent.id] = L3AgentSnapshot(host=agent.host)
 
-            # Generate inventory of the actual state of the openstack l3 agents and routers hosted on them
             for router in conn.network.routers(is_ha=True):
                 for agent in conn.network.routers_hosting_l3_agents(router):
+                    snapshot = self._inventory[agent.id]
                     if agent.ha_state == "active":
-                        self._inventory[agent.id]['active_routers'][router.id] = get_router_usage(
-                            router.id)
-                        self._inventory[agent.id]['usage'] += self._inventory[agent.id]['active_routers'][router.id]
+                        usage = get_router_usage(router.id, self._router_weights)
+                        snapshot.active_routers[router.id] = usage
+                        snapshot.usage += usage
                     elif agent.ha_state == "standby":
-                        self._inventory[agent.id]['standby_routers'].append(
-                            router.id)
+                        snapshot.standby_routers.append(router.id)
                     else:
                         raise L3AgentUnknownState(
                             f"Unknown status {agent.ha_state} on agent {agent.id}!")
@@ -118,18 +80,18 @@ class AgentInventory:
         self
     ):
         return "".join(
-            f"On {value['host']} ({key}) we got {len(value['active_routers'])} active routers "
-            f"and {len(value['standby_routers'])} standby routers! The usage is {format(value['usage'], '.2f')}\n"
-            for key, value in sorted(self._inventory.items(), key=lambda k: k[1]['host']))
+            f"On {snapshot.host} ({agent_id}) we got {len(snapshot.active_routers)} active routers "
+            f"and {len(snapshot.standby_routers)} standby routers! The usage is {format(snapshot.usage, '.2f')}\n"
+            for agent_id, snapshot in sorted(self._inventory.items(), key=lambda item: item[1].host))
 
     @property
     def inventory(
         self
-    ) -> dict:
-        """Get a inventory that contain informations about all Openstack L3 agents and hosted Openstack routers.
+    ) -> dict[str, L3AgentSnapshot]:
+        """Get the inventory of every Openstack L3 agent and the Openstack routers it hosts.
 
         Returns:
-            dict: inventory that contain informations about all Openstack L3 agents and hosted Openstack routers.
+            dict[str, L3AgentSnapshot]: mapping of Openstack L3 agent UUID to its snapshot.
         """
         return self._inventory
 
@@ -160,14 +122,14 @@ class AgentInventory:
             router (str): Openstack router that pass traffic between layer-3 networks.
             active_agent (str): Openstack L3 agent UUID.
         """
-        for agent_id, agent in self._inventory.items():
-            if agent_id == active_agent and router not in agent['active_routers']:
-                agent['active_routers'][router] = get_router_usage(
-                    router)
-                agent['usage'] += agent['active_routers'][router]
-            elif agent_id != active_agent and router in agent['active_routers']:
-                agent['active_routers'].pop(router)
-                agent['usage'] -= get_router_usage(router)
+        for agent_id, snapshot in self._inventory.items():
+            if agent_id == active_agent and router not in snapshot.active_routers:
+                usage = get_router_usage(router, self._router_weights)
+                snapshot.active_routers[router] = usage
+                snapshot.usage += usage
+            elif agent_id != active_agent and router in snapshot.active_routers:
+                snapshot.active_routers.pop(router)
+                snapshot.usage -= get_router_usage(router, self._router_weights)
 
     def move_standby_router(
         self,
@@ -182,17 +144,17 @@ class AgentInventory:
             active_agent (str): Openstack L3 agent UUID where the Openstack router is currently active.
             standby_agents (list[str]): Set of Openstack L3 agent UUID.
         """
-        for agent_id, agent in self._inventory.items():
-            if agent_id != active_agent and agent_id in standby_agents and router not in agent['standby_routers']:
-                agent['standby_routers'].append(router)
-            elif agent_id not in standby_agents and router in agent['standby_routers']:
-                agent['standby_routers'].remove(router)
+        for agent_id, snapshot in self._inventory.items():
+            if agent_id != active_agent and agent_id in standby_agents and router not in snapshot.standby_routers:
+                snapshot.standby_routers.append(router)
+            elif agent_id not in standby_agents and router in snapshot.standby_routers:
+                snapshot.standby_routers.remove(router)
 
     def sort_inventory(
         self,
         reverse: bool = False
     ) -> None:
-        """Sort the dictionnary of active_routers on each agent key.
+        """Sort the active_routers of each agent by usage.
         The purpose of this sort is then to choose how the algo will perform the migration.
         Default behavior is to sort active_routers on ascending order base of the load in order migrate less routers
         (but it mean that routers with a lot of load are more likely to migrate).
@@ -202,6 +164,6 @@ class AgentInventory:
             reverse (bool, optional): If set to True, then the list elements are sorted
             as if each comparison were reversed. Defaults to False.
         """
-        for agent in self._inventory.values():
-            agent['active_routers'] = dict(
-                sorted(agent['active_routers'].items(), key=lambda item: item[1], reverse=reverse))
+        for snapshot in self._inventory.values():
+            snapshot.active_routers = dict(
+                sorted(snapshot.active_routers.items(), key=lambda item: item[1], reverse=reverse))

@@ -4,8 +4,9 @@ from openstack.connection import Connection
 
 from router_distribution import _log
 from router_distribution.agent_inventory import AgentInventory
-from router_distribution.exceptions import NoTargetEvacuationFound
-from router_distribution.openstack_router import OpenstackRouter
+from router_distribution.exceptions import NoActiveAgentAvailable, NoTargetEvacuationFound
+from router_distribution.router_migrator import (DEFAULT_POLL_INTERVAL_SECONDS, DEFAULT_POLL_TIMEOUT_SECONDS,
+                                                 RouterMigrator)
 from router_distribution.utils import get_router_usage
 
 
@@ -23,7 +24,10 @@ class RouterDistribution:
         target_standby_agents: list[str],
         excluded_routers: list[str],
         sleep_timer: int,
-        dry_run: bool
+        dry_run: bool,
+        router_weights: dict[str, float] | None = None,
+        poll_interval: int = DEFAULT_POLL_INTERVAL_SECONDS,
+        poll_timeout: int = DEFAULT_POLL_TIMEOUT_SECONDS,
     ):
         """Prepare the class to contain importants variables to perform the distribution process of the routers.
         it also retrieve the list of routers that will be impacte by the distribution process.
@@ -41,14 +45,23 @@ class RouterDistribution:
                 process.
             sleep_timer (int): Sleep periode between each router migration.
             dry_run (bool): At True it only simulate migration. False to really perform it.
+            router_weights (dict[str, float], optional): mapping of Openstack router UUID to its usage
+                weight, used to plan a fair distribution. Routers not present fall back to the mean of
+                the configured weights, or an even 1.0 each if none are configured at all.
+            poll_interval (int): Delay between two checks of a router/agent state during a migration (seconds).
+            poll_timeout (int): Maximum time to wait for a router/agent state transition during a
+                migration (seconds).
         """
 
-        self._agent_inventory = AgentInventory(conn)
+        self._router_weights = router_weights or {}
+        self._agent_inventory = AgentInventory(conn, self._router_weights)
         self._agents_to_distribute = agents_to_distribute
         self._conn = conn
+        self._dry_run = dry_run
         self._excluded_routers = excluded_routers
         self._logger = _log.setup_logging("router_distribution")
-        self._openstack_router = OpenstackRouter(conn, dry_run)
+        self._router_migrator = RouterMigrator(
+            conn, dry_run, poll_interval, poll_timeout)
         self._routers_to_distribute = {}
         self._sleep_timer = sleep_timer
         self._target_active_agents = target_active_agents
@@ -57,6 +70,23 @@ class RouterDistribution:
 
         self.fill_router_to_distribute()
         self.update_target_usage_per_agent()
+
+    def _sleep_if_changed(
+        self,
+        changed: bool
+    ) -> None:
+        """Throttle between real Openstack migrations, without waiting for no-ops.
+
+        The sleep exists to avoid overloading Openstack L3 agents with concurrent VRRP
+        re-elections, so it's only useful right after a migration that actually performed an
+        API call. A router that was already correctly placed needs no throttling, and dry-run
+        never touches real infrastructure at all, so neither should pay the wait.
+
+        Args:
+            changed (bool): value returned by a RouterMigrator migrate_* call.
+        """
+        if changed and not self._dry_run:
+            time.sleep(self._sleep_timer)
 
     def check_already_isolated_overloaded_routers(
         self
@@ -78,17 +108,17 @@ class RouterDistribution:
                 # Check if it's already the case!
                 for agent_uuid, agent in inventory.items():
                     if (agent_uuid in self._target_active_agents and
-                            router in agent['active_routers'].keys() and len(agent['active_routers']) == 1):
+                            router in agent.active_routers and len(agent.active_routers) == 1):
                         self._logger.info(
                             "Overloaded router %s is already isolated on agent %s!",
-                            router, agent['host'])
-                        self._openstack_router.openstack_migrate_router(
+                            router, agent.host)
+                        changed = self._router_migrator.migrate_router(
                             router, agent_uuid, self._target_standby_agents)
                         self._agent_inventory.move_router(
                             router, agent_uuid, self._target_standby_agents)
                         self.pop_routers_to_distribute(router)
                         self.remove_target_active_agent(agent_uuid)
-                        time.sleep(self._sleep_timer)
+                        self._sleep_if_changed(changed)
                         break
 
     def check_correctly_placed_routers(
@@ -104,17 +134,17 @@ class RouterDistribution:
         for agent_uuid, agent in self._agent_inventory.inventory.items():
             current_usage = 0
             if agent_uuid in self._target_active_agents:
-                for router_uuid, router_usage in agent['active_routers'].items():
+                for router_uuid, router_usage in agent.active_routers.items():
                     if current_usage + router_usage <= self._target_usage_per_agent:
                         self._logger.info(
-                            "No need to move router %s from agent %s!", router_uuid, agent['host'])
+                            "No need to move router %s from agent %s!", router_uuid, agent.host)
                         current_usage += router_usage
-                        self._openstack_router.openstack_migrate_standby_router(
+                        changed = self._router_migrator.migrate_standby_router(
                             router_uuid, self._target_standby_agents)
                         self._agent_inventory.move_standby_router(
                             router_uuid, agent_uuid, self._target_standby_agents)
                         self.pop_routers_to_distribute(router_uuid)
-                        time.sleep(self._sleep_timer)
+                        self._sleep_if_changed(changed)
 
     def distribute_leftover_routers(
         self
@@ -122,10 +152,19 @@ class RouterDistribution:
         """In some cases, because the target usage limit on each agent is a mean, we need to exceed
         it in order to distribute the remaining router that need to migrate. In that case we look for
         the least used L3 agent and move the biggest router on it.
+
+        Raises:
+            NoActiveAgentAvailable: There is no target active Openstack L3 agent left to host the
+                remaining routers (they have all been consumed, e.g. by isolating overloaded routers).
         """
         while self._routers_to_distribute:
+            if not self._target_active_agents:
+                raise NoActiveAgentAvailable(
+                    f"There is no target active Openstack L3 agent left to host the remaining "
+                    f"routers {list(self._routers_to_distribute)}!")
+
             least_usage_agent = min(
-                self._target_active_agents, key=lambda k: self._agent_inventory.inventory[k]['usage'])
+                self._target_active_agents, key=lambda k: self._agent_inventory.inventory[k].usage)
 
             biggest_usage_router = max(
                 self._routers_to_distribute, key=lambda k: self._routers_to_distribute[k])
@@ -133,13 +172,13 @@ class RouterDistribution:
             self._logger.info(
                 "Migrating router %s (usage: %s) on agent %s (current usage: (%s).",
                 biggest_usage_router, self._routers_to_distribute[biggest_usage_router], least_usage_agent,
-                round(self._agent_inventory.inventory[least_usage_agent]['usage'], 2))
-            self._openstack_router.openstack_migrate_router(
+                round(self._agent_inventory.inventory[least_usage_agent].usage, 2))
+            changed = self._router_migrator.migrate_router(
                 biggest_usage_router, least_usage_agent, self._target_standby_agents)
             self._agent_inventory.move_router(
                 biggest_usage_router, least_usage_agent, self._target_standby_agents)
             self.pop_routers_to_distribute(biggest_usage_router)
-            time.sleep(self._sleep_timer)
+            self._sleep_if_changed(changed)
 
     def evacuate_agent(
         self,
@@ -154,8 +193,7 @@ class RouterDistribution:
         """
         excluded_routers = excluded_routers or []
         routers_to_evacuate = [router for router in
-                               self._agent_inventory.inventory[agent]['active_routers'].keys(
-                               )
+                               self._agent_inventory.inventory[agent].active_routers
                                if router not in excluded_routers]
         target_agents = set(self._target_active_agents) - {agent}
 
@@ -166,11 +204,11 @@ class RouterDistribution:
                 if not routers_to_evacuate:
                     break
                 router_to_move = routers_to_evacuate.pop()
-                self._openstack_router.openstack_migrate_router(
+                changed = self._router_migrator.migrate_router(
                     router_to_move, agent_uuid, self._target_standby_agents)
                 self._agent_inventory.move_router(
                     router_to_move, agent_uuid, self._target_standby_agents)
-                time.sleep(self._sleep_timer)
+                self._sleep_if_changed(changed)
 
     def fill_agent(
         self
@@ -182,26 +220,26 @@ class RouterDistribution:
             bool: Return True if a router has been moved.
         """
         for agent_uuid, agent in self._agent_inventory.inventory.items():
-            if agent_uuid in self._target_active_agents and agent['usage'] < self._target_usage_per_agent:
+            if agent_uuid in self._target_active_agents and agent.usage < self._target_usage_per_agent:
                 self._logger.info(
                     "There is still space to move agent on %s (current usage: %s, target usage: %s, "
                     "remaining usage: %s)",
-                    agent['host'], round(agent['usage'], 2), self._target_usage_per_agent,
-                    self._target_usage_per_agent - agent['usage'])
+                    agent.host, round(agent.usage, 2), self._target_usage_per_agent,
+                    self._target_usage_per_agent - agent.usage)
                 for router, usage in self._routers_to_distribute.items():
                     self._logger.info(
                         "Router %s have a usage of %s.", router, usage)
-                    if agent['usage'] + usage <= self._target_usage_per_agent:
-                        self._openstack_router.openstack_migrate_router(
+                    if agent.usage + usage <= self._target_usage_per_agent:
+                        changed = self._router_migrator.migrate_router(
                             router, agent_uuid, self._target_standby_agents)
                         self._agent_inventory.move_router(
                             router, agent_uuid, self._target_standby_agents)
                         self.pop_routers_to_distribute(router)
-                        time.sleep(self._sleep_timer)
+                        self._sleep_if_changed(changed)
                         return True
                     else:
                         self._logger.info(
-                            "Router %s is too big to move on %s", router, agent['host'])
+                            "Router %s is too big to move on %s", router, agent.host)
         return False
 
     def fill_router_to_distribute(
@@ -214,7 +252,7 @@ class RouterDistribution:
             for router in self._conn.network.agent_hosted_routers(agent):
                 if router.id not in self._excluded_routers:
                     self._routers_to_distribute[router.id] = get_router_usage(
-                        router.id)
+                        router.id, self._router_weights)
 
     def isolate_overloaded_routers(
         self
@@ -245,8 +283,8 @@ class RouterDistribution:
                     agent_with_few_router = min([i for i in inventory.items(
                     ) if i[0] in self._target_active_agents and
                         not [value for value in self._excluded_routers if value in (
-                            i[1]['active_routers'].keys())]],
-                        key=lambda item: len(item[1]['active_routers']))[0]
+                            i[1].active_routers)]],
+                        key=lambda item: len(item[1].active_routers))[0]
                 except ValueError:
                     raise NoTargetEvacuationFound(
                         f"There is no agent available to migrate and isolate the overloaded router {router}! "
@@ -255,16 +293,16 @@ class RouterDistribution:
                     )
                 self._logger.info(
                     "The router %s have an overload usage. He will be isolated on agent %s!",
-                    router, inventory[agent_with_few_router]['host'])
+                    router, inventory[agent_with_few_router].host)
                 self.evacuate_agent(agent_with_few_router, [router])
-                self._openstack_router.openstack_migrate_router(
+                changed = self._router_migrator.migrate_router(
                     router, agent_with_few_router, self._target_standby_agents)
                 self._agent_inventory.move_router(
                     router, agent_with_few_router, self._target_standby_agents)
                 self.pop_routers_to_distribute(router)
                 self.remove_target_active_agent(
                     agent_with_few_router)
-                time.sleep(self._sleep_timer)
+                self._sleep_if_changed(changed)
 
     def pop_routers_to_distribute(
         self,
@@ -356,7 +394,7 @@ class RouterDistribution:
             "--------------------------------------------------------------")
         self._logger.info(
             "And here the final state based on Openstack API (it should match the previous inventory printed):")
-        self._logger.info(AgentInventory(self._conn))
+        self._logger.info(AgentInventory(self._conn, self._router_weights))
 
     def update_target_usage_per_agent(
         self

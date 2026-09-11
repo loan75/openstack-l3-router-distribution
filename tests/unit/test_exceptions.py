@@ -22,6 +22,9 @@ class TestException(TestCase):
     def _do_raise_agent_inventory_error(self, message):
         raise exceptions.AgentInventoryError(message)
 
+    def _do_raise_no_active_agent_available(self, message):
+        raise exceptions.NoActiveAgentAvailable(message)
+
     def test_l3_agent_unknown_state(self):
         with self.assertRaises(exceptions.L3AgentUnknownState) as exc:
             self._do_raise_l3(self.message)
@@ -45,4 +48,9 @@ class TestException(TestCase):
     def test_agent_inventory_error(self):
         with self.assertRaises(exceptions.AgentInventoryError) as exc:
             self._do_raise_agent_inventory_error(self.message)
+        self.assertEqual(exc.exception.args[0], self.message)
+
+    def test_no_active_agent_available(self):
+        with self.assertRaises(exceptions.NoActiveAgentAvailable) as exc:
+            self._do_raise_no_active_agent_available(self.message)
         self.assertEqual(exc.exception.args[0], self.message)

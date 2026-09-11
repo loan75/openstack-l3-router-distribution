@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "This script  will distribute the load of the routers in HA mode on your l3 agent! As an input you need to provide the list of the l3 agents that you want to distribute (agents_to_distribute), the l3 agents that will be candidates as an active host (active_agents) and the l3 agents that will be candidates as a standby host (standby_agents). The script will then select ALL the routers hosted the list agents_to_distribute, distribute the active router on the list active_agents and extend all the router in standby mode on the list standby_agents!"
 authors = ["Loan Harrouin"]
 readme = "README.md"
+license = "Apache-2.0"
 
 [tool.poetry.dependencies]
 python = "^3.14"
@@ -23,3 +24,9 @@ dev = [
     "pytest-cov (>=7.1.0,<8.0.0)",
     "pre-commit (>=4.6.2,<5.0.0)"
 ]
+
+[tool.isort]
+line_length = 120
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

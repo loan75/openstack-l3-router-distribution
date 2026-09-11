@@ -1,6 +1,7 @@
 from unittest import TestCase, mock
 
 from router_distribution import agent_inventory
+from router_distribution.agent_inventory import L3AgentSnapshot
 from router_distribution.exceptions import L3AgentUnknownState
 
 
@@ -71,65 +72,68 @@ class TestInitAgentInventory(TestCase):
         connection_mock.network.routers.return_value = router_list_mock
         connection_mock.network.routers_hosting_l3_agents.side_effect = router_l3_agent_list_mock
 
-        inventory = agent_inventory.AgentInventory(connection_mock)
+        router_weights = {"some": "weights"}
+        inventory = agent_inventory.AgentInventory(
+            connection_mock, router_weights)
 
-        connection_mock.network.agents.asset_called_once_with(
+        connection_mock.network.agents.assert_called_once_with(
             agent_type="l3 agent")
-        connection_mock.network.routers.asset_called_once_with(is_ha=True)
+        connection_mock.network.routers.assert_called_once_with(is_ha=True)
 
         router_l3_agent_calls = [mock.call(router)
                                  for router in router_list_mock]
         connection_mock.network.routers_hosting_l3_agents.assert_has_calls(
             router_l3_agent_calls)
-        sort_mock.asset_called_once()
+        usage_mock.assert_called_with(router9_mock.id, router_weights)
+        sort_mock.assert_called_once()
 
         target_inventory = {
-            agent1_mock.id: {
-                'active_routers': {
+            agent1_mock.id: L3AgentSnapshot(
+                host=agent1_mock.host,
+                active_routers={
                     router1_mock.id: 5,
                     router3_mock.id: 5,
                     router5_mock.id: 5,
                     router7_mock.id: 5,
                     router9_mock.id: 5,
                 },
-                'standby_routers': [],
-                'host': agent1_mock.host,
-                'usage': 25,
-            },
-            agent2_mock.id: {
-                'active_routers': {},
-                'standby_routers': [
+                standby_routers=[],
+                usage=25,
+            ),
+            agent2_mock.id: L3AgentSnapshot(
+                host=agent2_mock.host,
+                active_routers={},
+                standby_routers=[
                     router1_mock.id,
                     router3_mock.id,
                     router5_mock.id,
                     router7_mock.id,
                     router9_mock.id,
                 ],
-                'host': agent2_mock.host,
-                'usage': 0,
-            },
-            agent3_mock.id: {
-                'active_routers': {
+                usage=0,
+            ),
+            agent3_mock.id: L3AgentSnapshot(
+                host=agent3_mock.host,
+                active_routers={
                     router2_mock.id: 10,
                     router4_mock.id: 10,
                     router6_mock.id: 10,
                     router8_mock.id: 10,
                 },
-                'standby_routers': [],
-                'host': agent3_mock.host,
-                'usage': 40,
-            },
-            agent4_mock.id: {
-                'active_routers': {},
-                'standby_routers': [
+                standby_routers=[],
+                usage=40,
+            ),
+            agent4_mock.id: L3AgentSnapshot(
+                host=agent4_mock.host,
+                active_routers={},
+                standby_routers=[
                     router2_mock.id,
                     router4_mock.id,
                     router6_mock.id,
                     router8_mock.id,
                 ],
-                'host': agent4_mock.host,
-                'usage': 0,
-            },
+                usage=0,
+            ),
         }
 
         self.assertEqual(inventory._inventory, target_inventory)
@@ -190,6 +194,10 @@ class TestInitAgentInventory(TestCase):
     def test_get_inventory(self, _, __, connection_mock):
         inventory = agent_inventory.AgentInventory(connection_mock)
         self.assertEqual(inventory._inventory, inventory.inventory)
+
+    def test_default_router_weights(self, _, __, connection_mock):
+        inventory = agent_inventory.AgentInventory(connection_mock)
+        self.assertEqual(inventory._router_weights, {})
 
 
 class TestAgentInventoryOperations(TestCase):
@@ -258,52 +266,52 @@ class TestAgentInventoryOperations(TestCase):
         connection_mock.network.routers_hosting_l3_agents.side_effect = router_l3_agent_list_mock
         self.inventory = agent_inventory.AgentInventory(connection_mock)
         self.target_inventory = {
-            agent1_mock.id: {
-                'active_routers': {
+            agent1_mock.id: L3AgentSnapshot(
+                host=agent1_mock.host,
+                active_routers={
                     router3_mock.id: 1,
                     router9_mock.id: 3,
                     router1_mock.id: 5,
                     router7_mock.id: 6,
                     router5_mock.id: 12,
                 },
-                'standby_routers': [],
-                'host': agent1_mock.host,
-                'usage': 27,
-            },
-            agent2_mock.id: {
-                'active_routers': {},
-                'standby_routers': [
+                standby_routers=[],
+                usage=27,
+            ),
+            agent2_mock.id: L3AgentSnapshot(
+                host=agent2_mock.host,
+                active_routers={},
+                standby_routers=[
                     router1_mock.id,
                     router3_mock.id,
                     router5_mock.id,
                     router7_mock.id,
                     router9_mock.id,
                 ],
-                'host': agent2_mock.host,
-                'usage': 0,
-            },
-            agent3_mock.id: {
-                'active_routers': {
+                usage=0,
+            ),
+            agent3_mock.id: L3AgentSnapshot(
+                host=agent3_mock.host,
+                active_routers={
                     router4_mock.id: 2,
                     router8_mock.id: 7,
                     router2_mock.id: 10,
                     router6_mock.id: 14,
                 },
-                'standby_routers': [],
-                'host': agent3_mock.host,
-                'usage': 33,
-            },
-            agent4_mock.id: {
-                'active_routers': {},
-                'standby_routers': [
+                standby_routers=[],
+                usage=33,
+            ),
+            agent4_mock.id: L3AgentSnapshot(
+                host=agent4_mock.host,
+                active_routers={},
+                standby_routers=[
                     router2_mock.id,
                     router4_mock.id,
                     router6_mock.id,
                     router8_mock.id,
                 ],
-                'host': agent4_mock.host,
-                'usage': 0,
-            },
+                usage=0,
+            ),
         }
 
     @mock.patch('router_distribution.agent_inventory.AgentInventory.move_active_router')
@@ -330,13 +338,13 @@ class TestAgentInventoryOperations(TestCase):
         previous_active_agent = "11111111-1111-1111-1111-111111111111"
 
         self.inventory.move_active_router(router, active_agent)
-        usage_mock.assert_called_with(router)
+        usage_mock.assert_called_with(router, self.inventory._router_weights)
 
-        self.target_inventory[previous_active_agent]['active_routers'].pop(
+        self.target_inventory[previous_active_agent].active_routers.pop(
             router)
-        self.target_inventory[previous_active_agent]['usage'] -= usage_mock.return_value
-        self.target_inventory[active_agent]['active_routers'][router] = usage_mock.return_value
-        self.target_inventory[active_agent]['usage'] += usage_mock.return_value
+        self.target_inventory[previous_active_agent].usage -= usage_mock.return_value
+        self.target_inventory[active_agent].active_routers[router] = usage_mock.return_value
+        self.target_inventory[active_agent].usage += usage_mock.return_value
 
         self.assertEqual(self.inventory.inventory, self.target_inventory)
 
@@ -350,20 +358,20 @@ class TestAgentInventoryOperations(TestCase):
 
         self.inventory.move_standby_router(router, active_agent, standby_agent)
 
-        self.target_inventory[previous_standby_agent]['standby_routers'].remove(
+        self.target_inventory[previous_standby_agent].standby_routers.remove(
             router)
         for agent in standby_agent:
-            self.target_inventory[agent]['standby_routers'].append(router)
+            self.target_inventory[agent].standby_routers.append(router)
         self.assertEqual(self.inventory.inventory, self.target_inventory)
 
     def test_sort_inventory(self):
 
         for agent in self.inventory.inventory.keys():
-            if self.inventory.inventory[agent]['active_routers']:
-                self.assertFalse(list(self.inventory.inventory[agent]['active_routers'].items())
-                                 == list(self.target_inventory[agent]['active_routers'].items()))
+            if self.inventory.inventory[agent].active_routers:
+                self.assertFalse(list(self.inventory.inventory[agent].active_routers.items())
+                                 == list(self.target_inventory[agent].active_routers.items()))
         self.inventory.sort_inventory()
         for agent in self.inventory.inventory.keys():
-            if self.inventory.inventory[agent]['active_routers']:
-                self.assertTrue(list(self.inventory.inventory[agent]['active_routers'].items())
-                                == list(self.target_inventory[agent]['active_routers'].items()))
+            if self.inventory.inventory[agent].active_routers:
+                self.assertTrue(list(self.inventory.inventory[agent].active_routers.items())
+                                == list(self.target_inventory[agent].active_routers.items()))
