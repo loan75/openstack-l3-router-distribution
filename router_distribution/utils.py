@@ -141,6 +141,25 @@ def non_negative_int_type(
     return int(arg_value)
 
 
+def positive_int_type(
+    arg_value: str
+) -> int:
+    """Verify that the arg received is an integer greater than 0.
+
+    Args:
+        arg_value (str): input to check
+
+    Returns:
+        int: the input converted.
+
+    Raises:
+        ArgumentTypeError: if input isn't a positive integer.
+    """
+    if (value := non_negative_int_type(arg_value)) == 0:
+        raise ArgumentTypeError("must be greater than 0")
+    return value
+
+
 def uuid_type(
     arg_value: str
 ) -> str:

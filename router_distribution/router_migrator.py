@@ -1,12 +1,11 @@
+import asyncio
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 
 from keystoneauth1.exceptions import HttpServerError, RetriableConnectionFailure
 from openstack.connection import Connection
 from openstack.exceptions import HttpException, NotFoundException, raise_from_response
 from openstack.network.v2.agent import RouterL3Agent
-from waiting import wait
-from waiting.exceptions import TimeoutExpired
 
 from router_distribution import _log
 from router_distribution.exceptions import (
@@ -19,7 +18,7 @@ from router_distribution.exceptions import (
 from router_distribution.utils import L3_AGENT_TYPE, describe_agents, get_active_agent
 
 #: Default delay between two checks of a router/agent state (seconds).
-DEFAULT_POLL_INTERVAL_SECONDS = 10
+DEFAULT_POLL_INTERVAL_SECONDS = 5
 #: Default maximum time to wait for a router/agent state transition to complete (seconds).
 DEFAULT_POLL_TIMEOUT_SECONDS = 60
 #: Default time left to the L3 agents to start/stop keepalived before switching the active one (seconds).
@@ -43,22 +42,24 @@ class RouterMigrator:
     This class forces a specific outcome by first preparing the desired agent as a standby, then
     reducing the router to this agent and the active one, and only then removing the active one -
     so the desired agent is the sole survivor, is ready, and gets elected active.
+
+    Migrations are coroutines, so that several routers can be migrated at the same time: nearly all the duration of
+    a migration is spent waiting for the L3 agents. The API requests themselves are sent one at a time, because
+    nothing guarantees that openstacksdk can be used by several threads.
     """
 
     def __init__(
             self,
             conn: Connection,
-            dry_run: bool,
             poll_interval: int = DEFAULT_POLL_INTERVAL_SECONDS,
             poll_timeout: int = DEFAULT_POLL_TIMEOUT_SECONDS,
             settle_time: int = DEFAULT_SETTLE_TIME_SECONDS,
     ):
-        """Store the conn, dry_run and polling configuration.
+        """Store the conn and polling configuration.
 
         Args:
             conn (Connection):  It is the primary interface to the Python Openstack SDK.
                 It maintains a context for a connection to a region of a cloud provider.
-            dry_run (bool): At True it only simulate migration. False to really perform it.
             poll_interval (int): Delay between two checks of a router/agent state (seconds).
             poll_timeout (int): Maximum time to wait for a router/agent state transition to
                 complete (seconds). Increase it on clouds where L3 HA convergence is slow.
@@ -67,7 +68,6 @@ class RouterMigrator:
                 doesn't expose these steps, so they can't be polled.
         """
         self._conn = conn
-        self._dry_run = dry_run
         self._poll_interval = poll_interval
         self._poll_timeout = poll_timeout
         self._settle_time = settle_time
@@ -85,18 +85,7 @@ class RouterMigrator:
         """
         return self._conn
 
-    @property
-    def dry_run(
-        self
-    ) -> bool:
-        """Return dry_run boolean.
-
-        Returns:
-            bool: At True it only simulate migration. False to really perform it.
-        """
-        return self._dry_run
-
-    def migrate_router(
+    async def migrate_router(
         self,
         router: str,
         active_agent: str,
@@ -127,36 +116,31 @@ class RouterMigrator:
         self._logger.info(
             "Migrating router %s: active on %s, standby on %s", router, active_agent, sorted(standbys))
 
-        if self.dry_run:
-            self._logger.info(
-                "DRYRUN: Router %s is now active on %s and standby on %s!", router, active_agent, sorted(standbys))
-            return True
-
         try:
-            initial = self._get_hosting_agents(router)
+            initial = await self._get_hosting_agents(router)
             current_active = self._get_active_agent(router, initial)
             if current_active == active_agent and initial.keys() == {active_agent, *standbys}:
                 self._logger.info("Router %s is already correctly placed", router)
                 return False
-            self._check_agents({active_agent, *standbys})
+            await self._check_agents({active_agent, *standbys})
         except OPENSTACK_ERRORS as error:
             raise self._get_failure(router, error) from error
 
         try:
             if current_active != active_agent:
-                self._switch_active(router, initial, current_active, active_agent)
-            self._set_standbys(router, active_agent, standbys)
-        except (*OPENSTACK_ERRORS, RouterException, TimeoutExpired) as error:
+                await self._switch_active(router, initial, current_active, active_agent)
+            await self._set_standbys(router, active_agent, standbys)
+        except (*OPENSTACK_ERRORS, RouterException) as error:
             failure = self._get_failure(router, error)
             if not isinstance(failure, RouterNotFound):
-                self._restore(router, initial)
+                await self._restore(router, initial)
             raise failure from error
 
         self._logger.info(
             "Router %s is now active on %s and standby on %s!", router, active_agent, sorted(standbys))
         return True
 
-    def _switch_active(
+    async def _switch_active(
         self,
         router: str,
         hosting_agents: dict[str, RouterL3Agent],
@@ -174,28 +158,30 @@ class RouterMigrator:
         others = hosting_agents.keys() - {current_active, target}
 
         if target not in hosting_agents:
-            self._set_hosted(router, target, True)
-        self._wait_ready(router, {target})
+            await self._set_hosted(router, target, True)
+        await self._wait_ready(router, {target})
 
         # VRRP doesn't let us choose between several standbys: target must be the only one left
-        self._remove_standbys(router, hosting_agents, others)
+        await self._remove_standbys(router, hosting_agents, others)
 
         if others or target not in hosting_agents:
-            time.sleep(self._settle_time)
+            await asyncio.sleep(self._settle_time)
 
         # Openstack may have moved the router in the meantime: check again right before the switch
-        if not self._is_ready(router, {target}):
+        if not await self._is_ready(router, {target}):
             raise RouterMigrationError(f"agent {target} is not ready anymore")
-        active = self._get_active_agent(router, self._get_hosting_agents(router))
+        active = self._get_active_agent(router, await self._get_hosting_agents(router))
         if active not in (current_active, target):
             raise RouterMigrationError(f"the active instance moved to agent {active} during the migration")
 
         if active != target:
-            self._set_hosted(router, active, False)
-        self._wait(lambda: get_active_agent(self._get_hosting_agents(router).values()) == target,
-                   f"router {router} to be active on agent {target}")
+            await self._set_hosted(router, active, False)
 
-    def _set_standbys(
+        async def is_active():
+            return get_active_agent((await self._get_hosting_agents(router)).values()) == target
+        await self._wait(is_active, f"router {router} to be active on agent {target}")
+
+    async def _set_standbys(
         self,
         router: str,
         active_agent: str,
@@ -208,17 +194,17 @@ class RouterMigrator:
             active_agent (str): UUID of the L3 agent that is currently active, it's never removed.
             standbys (set[str]): UUIDs of the L3 agents that must be standby.
         """
-        for agent in sorted(standbys - self._get_hosting_agents(router).keys()):
-            self._set_hosted(router, agent, True)
-        self._wait_ready(router, standbys)
+        for agent in sorted(standbys - (await self._get_hosting_agents(router)).keys()):
+            await self._set_hosted(router, agent, True)
+        await self._wait_ready(router, standbys)
 
-        hosting_agents = self._get_hosting_agents(router)
+        hosting_agents = await self._get_hosting_agents(router)
         active = self._get_active_agent(router, hosting_agents)
         if active != active_agent:
             raise RouterMigrationError(f"the active instance moved to agent {active} during the migration")
-        self._remove_standbys(router, hosting_agents, hosting_agents.keys() - standbys - {active_agent})
+        await self._remove_standbys(router, hosting_agents, hosting_agents.keys() - standbys - {active_agent})
 
-    def _remove_standbys(
+    async def _remove_standbys(
         self,
         router: str,
         hosting_agents: dict[str, RouterL3Agent],
@@ -236,9 +222,9 @@ class RouterMigrator:
                 self._logger.warning(
                     "Agent %s is dead: router %s can't be stopped there. Make sure that its host is really down!",
                     hosting_agents[agent].host, router)
-            self._set_hosted(router, agent, False)
+            await self._set_hosted(router, agent, False)
 
-    def _restore(
+    async def _restore(
         self,
         router: str,
         initial: dict[str, RouterL3Agent]
@@ -253,14 +239,14 @@ class RouterMigrator:
         """
         self._logger.warning("Migration of router %s failed: restoring its previous agents", router)
         try:
-            hosting_agents = self._get_hosting_agents(router)
+            hosting_agents = await self._get_hosting_agents(router)
             for agent in sorted(initial.keys() - hosting_agents.keys()):
                 if initial[agent].is_alive:
-                    self._set_hosted(router, agent, True)
+                    await self._set_hosted(router, agent, True)
             active = get_active_agent(hosting_agents.values())
             for agent in sorted(hosting_agents.keys() - initial.keys()):
                 if active not in (None, agent):
-                    self._set_hosted(router, agent, False)
+                    await self._set_hosted(router, agent, False)
         except OPENSTACK_ERRORS as error:
             self._logger.error("Previous agents of router %s could not be restored: %s", router, error)
 
@@ -282,12 +268,12 @@ class RouterMigrator:
             self._logger.debug("Can't check if router %s still exists: %s", router, check_error)
         return RouterMigrationError(f"Failed to migrate router {router}: {error}")
 
-    def _get_hosting_agents(
+    async def _get_hosting_agents(
         self,
         router: str
     ) -> dict[str, RouterL3Agent]:
         """Retrieve the L3 agents hosting a router and its HA state on each of them, by agent UUID."""
-        return self._call(
+        return await self._call(
             lambda: {agent.id: agent for agent in self._conn.network.routers_hosting_l3_agents(router)})
 
     def _get_active_agent(
@@ -307,7 +293,7 @@ class RouterMigrator:
                 f"({describe_agents(hosting_agents.values())})")
         return active_agent
 
-    def _check_agents(
+    async def _check_agents(
         self,
         agents: set[str]
     ) -> None:
@@ -316,13 +302,13 @@ class RouterMigrator:
         Raises:
             RouterMigrationError: At least one of them is dead, disabled or deleted. Nothing was changed.
         """
-        usable_agents = self._call(
+        usable_agents = await self._call(
             lambda: {agent.id for agent in self._conn.network.agents(agent_type=L3_AGENT_TYPE)
                      if agent.is_alive and agent.is_admin_state_up})
         if unusable_agents := sorted(agents - usable_agents):
             raise RouterMigrationError(f"L3 agents {unusable_agents} are dead, disabled or deleted")
 
-    def _is_ready(
+    async def _is_ready(
         self,
         router: str,
         agents: set[str]
@@ -332,24 +318,24 @@ class RouterMigrator:
         The HA state can't tell it: Openstack reports "standby" as soon as the router is scheduled on an
         agent, long before it's built there. The agent only starts keepalived once the HA port is ACTIVE.
         """
-        hosting_agents = self._get_hosting_agents(router)
-        ready_hosts = self._call(
+        hosting_agents = await self._get_hosting_agents(router)
+        ready_hosts = await self._call(
             lambda: {port.binding_host_id for port in self._conn.network.ports(
                 device_id=router, device_owner="network:router_ha_interface") if port.status == "ACTIVE"})
         return all(
             agent in hosting_agents and hosting_agents[agent].is_alive and hosting_agents[agent].host in ready_hosts
             for agent in agents)
 
-    def _wait_ready(
+    async def _wait_ready(
         self,
         router: str,
         agents: set[str]
     ) -> None:
         """Wait until a router can fail over on some L3 agents."""
-        self._wait(lambda: self._is_ready(router, agents),
-                   f"router {router} to be ready on agents {sorted(agents)}")
+        await self._wait(lambda: self._is_ready(router, agents),
+                         f"router {router} to be ready on agents {sorted(agents)}")
 
-    def _set_hosted(
+    async def _set_hosted(
         self,
         router: str,
         agent: str,
@@ -363,11 +349,11 @@ class RouterMigrator:
                           "to" if hosted else "from", agent)
         url = f"/agents/{agent}/l3-routers"
         if hosted:
-            self._call(lambda: raise_from_response(self._conn.network.post(url, json={"router_id": router})))
+            await self._call(lambda: raise_from_response(self._conn.network.post(url, json={"router_id": router})))
         else:
-            self._call(lambda: raise_from_response(self._conn.network.delete(f"{url}/{router}")))
+            await self._call(lambda: raise_from_response(self._conn.network.delete(f"{url}/{router}")))
 
-    def _call[T](
+    async def _call[T](
         self,
         request: Callable[[], T]
     ) -> T:
@@ -380,13 +366,17 @@ class RouterMigrator:
                 if not _is_transient(error) or time.monotonic() >= deadline:
                     raise
                 self._logger.warning("Openstack API error, it will be retried: %s", error)
-            time.sleep(self._poll_interval)
+            await asyncio.sleep(self._poll_interval)
 
-    def _wait(
+    async def _wait(
         self,
-        predicate: Callable[[], bool],
+        condition: Callable[[], Awaitable[bool]],
         waiting_for: str
     ) -> None:
-        """Wait until predicate is true, for up to poll_timeout seconds."""
-        wait(predicate, sleep_seconds=self._poll_interval, timeout_seconds=self._poll_timeout,
-             waiting_for=waiting_for)
+        """Wait until a condition is met, for up to poll_timeout seconds."""
+        deadline = time.monotonic() + self._poll_timeout
+        while not await condition():
+            if time.monotonic() >= deadline:
+                raise RouterMigrationError(
+                    f"timeout of {self._poll_timeout} seconds expired waiting for {waiting_for}")
+            await asyncio.sleep(self._poll_interval)

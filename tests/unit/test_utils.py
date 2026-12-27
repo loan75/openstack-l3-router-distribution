@@ -40,6 +40,12 @@ class TestUtils(TestCase):
             with self.subTest(value), self.assertRaises(ArgumentTypeError):
                 utils.non_negative_int_type(value)
 
+    def test_positive_int(self):
+        self.assertEqual(utils.positive_int_type("1"), 1)
+        for value in ("0", "-1", "toto"):
+            with self.subTest(value), self.assertRaises(ArgumentTypeError):
+                utils.positive_int_type(value)
+
     def test_mean_usage(self):
         self.assertEqual(utils.get_mean_usage(
             {'router1': 100, 'router2': 50}), 75)

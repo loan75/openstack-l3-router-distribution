@@ -22,20 +22,6 @@ class InvalidAgentError(RouterException):
         super().__init__(message)
 
 
-class NoTargetEvacuationFound(RouterException):
-    """No Openstack L3 agent is available to isolate an overloaded router on."""
-
-    def __init__(self, message=None):
-        super().__init__(message)
-
-
-class NoActiveAgentAvailable(RouterException):
-    """No target active Openstack L3 agent is left to host a router that still needs to be distributed."""
-
-    def __init__(self, message=None):
-        super().__init__(message)
-
-
 class NoActiveAgentFound(RouterException):
     """A router doesn't have exactly one alive active Openstack L3 agent."""
 
@@ -59,13 +45,6 @@ class AgentInventoryError(RouterException):
 
 class RouterNotFound(RouterException):
     """A router was deleted from Openstack since the inventory was built."""
-
-    def __init__(self, message=None):
-        super().__init__(message)
-
-
-class DistributionStopped(RouterException):
-    """The distribution stopped before the end (too many failures, or stop requested by the operator)."""
 
     def __init__(self, message=None):
         super().__init__(message)

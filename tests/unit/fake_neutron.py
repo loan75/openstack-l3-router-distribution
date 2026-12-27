@@ -11,6 +11,8 @@ import heapq
 import itertools
 import json
 import re
+import selectors
+import threading
 from collections import Counter
 from unittest import TestCase, mock
 from uuid import uuid4
@@ -44,6 +46,7 @@ class FakeNeutron(requests.adapters.BaseAdapter):
         self.outage = Counter()  # router: seconds without any active instance
         self.broken = set()  # (router, agent) that the agent never manages to build
         self.requests = []
+        self.lock = threading.Lock()  # the inventory is loaded by several threads
         self.on_request = lambda method, path: None  # can return (status, body) or an exception to raise
 
     # Virtual clock
@@ -57,6 +60,12 @@ class FakeNeutron(requests.adapters.BaseAdapter):
             self.now, _, event = heapq.heappop(self._events)
             event()
         self.now = end
+
+    def select(self, timeout=None):
+        """Replace the wait of the asyncio event loop. Nothing but the clock can wake it up."""
+        assert timeout is not None, "deadlock"
+        self.sleep(timeout)
+        return []
 
     def _after(self, delay, event):
         heapq.heappush(self._events, (self.now + delay, next(self._count), event))
@@ -141,9 +150,10 @@ class FakeNeutron(requests.adapters.BaseAdapter):
     # HTTP API
 
     def send(self, request, **kwargs):
-        self.sleep(API_LATENCY)
-        self.requests.append((request.method, request.path_url))
-        answer = self.on_request(request.method, request.path_url) or self._answer(request)
+        with self.lock:
+            self.sleep(API_LATENCY)
+            self.requests.append((request.method, request.path_url))
+            answer = self.on_request(request.method, request.path_url) or self._answer(request)
         if isinstance(answer, Exception):
             raise answer
         response = requests.Response()
@@ -206,9 +216,8 @@ class FakeNeutronTestCase(TestCase):
             network_api_version="2")
         self.addCleanup(self.conn.close)
 
-        for name, fake in (("sleep", self.neutron.sleep), ("time", self.neutron.time),
-                           ("monotonic", self.neutron.time)):
-            patcher = mock.patch(f"time.{name}", fake)
+        for patcher in (mock.patch("time.time", self.neutron.time), mock.patch("time.monotonic", self.neutron.time),
+                        mock.patch.object(selectors.DefaultSelector, "select", self.neutron.select)):
             patcher.start()
             self.addCleanup(patcher.stop)
 

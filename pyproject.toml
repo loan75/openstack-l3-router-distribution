@@ -10,7 +10,6 @@ license = "Apache-2.0"
 python = "^3.14"
 keystoneauth1 = "^5.17.0"
 openstacksdk = "^4.20.0"
-waiting = "^1.5.0"
 
 
 [build-system]

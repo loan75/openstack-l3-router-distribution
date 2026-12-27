@@ -7,7 +7,7 @@ from unittest import TestCase, mock
 from keystoneauth1.exceptions import ConnectFailure
 
 from router_distribution import __main__
-from router_distribution.distribution import DEFAULT_MAX_FAILURES
+from router_distribution.distribution import DEFAULT_MAX_FAILURES, DEFAULT_PARALLEL_MIGRATIONS
 from router_distribution.exceptions import DistributionIncomplete
 from router_distribution.router_migrator import (
     DEFAULT_POLL_INTERVAL_SECONDS,
@@ -55,7 +55,7 @@ class TestMain(TestCase):
         distribution_mock.assert_called_once_with(
             conn_mock(), [agents_to_distribute], [active_agents], [standby_agents], set(), int(timer), False,
             {}, DEFAULT_POLL_INTERVAL_SECONDS, DEFAULT_POLL_TIMEOUT_SECONDS, DEFAULT_SETTLE_TIME_SECONDS,
-            DEFAULT_MAX_FAILURES)
+            DEFAULT_MAX_FAILURES, DEFAULT_PARALLEL_MIGRATIONS)
 
     def test_main_check_default_values(self, _, conn_mock, regex_mock, distribution_mock):
         agents_to_distribute = "6663ae0d-4f38-4533-a7fe-6c9fa780fa4e"
@@ -69,7 +69,7 @@ class TestMain(TestCase):
         distribution_mock.assert_called_once_with(
             conn_mock(), [agents_to_distribute], [active_agents], [standby_agents], set(), 10, True,
             {}, DEFAULT_POLL_INTERVAL_SECONDS, DEFAULT_POLL_TIMEOUT_SECONDS, DEFAULT_SETTLE_TIME_SECONDS,
-            DEFAULT_MAX_FAILURES)
+            DEFAULT_MAX_FAILURES, DEFAULT_PARALLEL_MIGRATIONS)
 
     def test_main_excluded_routers_merged_with_default(self, _, conn_mock, regex_mock, distribution_mock):
         agents_to_distribute = "6663ae0d-4f38-4533-a7fe-6c9fa780fa4e"
@@ -84,7 +84,7 @@ class TestMain(TestCase):
         distribution_mock.assert_called_once_with(
             conn_mock(), [agents_to_distribute], [active_agents], [standby_agents], {excluded_router}, 10, True,
             {}, DEFAULT_POLL_INTERVAL_SECONDS, DEFAULT_POLL_TIMEOUT_SECONDS, DEFAULT_SETTLE_TIME_SECONDS,
-            DEFAULT_MAX_FAILURES)
+            DEFAULT_MAX_FAILURES, DEFAULT_PARALLEL_MIGRATIONS)
 
     def test_main_weights_file_and_poll_options(self, _, conn_mock, regex_mock, distribution_mock):
         agents_to_distribute = "6663ae0d-4f38-4533-a7fe-6c9fa780fa4e"
@@ -98,11 +98,11 @@ class TestMain(TestCase):
             __main__.main(
                 ["-d", agents_to_distribute, "-a", active_agents, "-s", standby_agents,
                  "-w", "weights.json", "--poll-interval", "1", "--poll-timeout", "5",
-                 "--settle-time", "3", "--max-failures", "0"])
+                 "--settle-time", "3", "--max-failures", "0", "--parallel", "4"])
             load_weights_mock.assert_called_once_with("weights.json")
         distribution_mock.assert_called_once_with(
             conn_mock(), [agents_to_distribute], [active_agents], [standby_agents], set(), 10, True,
-            router_weights, 1, 5, 3, 0)
+            router_weights, 1, 5, 3, 0, 4)
 
     def test_main_log_loop(self, log_mock, conn_mock, _, __):
 

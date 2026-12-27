@@ -7,14 +7,20 @@ from openstack import connect
 
 from router_distribution import _log
 from router_distribution.config import DEFAULT_EXCLUDED_ROUTERS
-from router_distribution.distribution import DEFAULT_MAX_FAILURES, RouterDistribution
+from router_distribution.distribution import DEFAULT_MAX_FAILURES, DEFAULT_PARALLEL_MIGRATIONS, RouterDistribution
 from router_distribution.exceptions import OPENSTACK_ERRORS, RouterException
 from router_distribution.router_migrator import (
     DEFAULT_POLL_INTERVAL_SECONDS,
     DEFAULT_POLL_TIMEOUT_SECONDS,
     DEFAULT_SETTLE_TIME_SECONDS,
 )
-from router_distribution.utils import L3_AGENT_TYPE, load_router_weights, non_negative_int_type, uuid_type
+from router_distribution.utils import (
+    L3_AGENT_TYPE,
+    load_router_weights,
+    non_negative_int_type,
+    positive_int_type,
+    uuid_type,
+)
 
 #: Maximum time to wait for the answer of an API request, unless api_timeout is set in clouds.yaml (seconds).
 #: openstacksdk waits forever by default: a silently dropped connection would hang the script.
@@ -22,12 +28,12 @@ API_TIMEOUT_SECONDS = 120
 
 
 def run_until_stopped(distribution, logger):
-    """Run the distribution. The first Ctrl-C (or SIGTERM) lets it finish the current router, so that it's not
-    left half migrated. The second one aborts it immediately.
+    """Run the distribution. The first Ctrl-C (or SIGTERM) lets it finish the migrations in progress, so that no
+    router is left half migrated. The second one aborts it immediately.
     """
     def stop(signum, _):
-        logger.warning("Stop requested: the migration of the current router will be finished first. "
-                       "Press Ctrl-C again to abort it immediately (the router can be left without standby).")
+        logger.warning("Stop requested: the migrations in progress will be finished first. "
+                       "Press Ctrl-C again to abort them immediately (routers can be left without standby).")
         distribution.request_stop()
         signal.signal(signum, signal.default_int_handler)
 
@@ -59,6 +65,10 @@ def main(argv=None):
     parser.add_argument("-t", "--sleep-timer", dest="sleep_timer",
                         metavar="10", type=non_negative_int_type, default=10,
                         help="Sleep periode between each router migration")
+    parser.add_argument("-p", "--parallel", dest="parallel",
+                        metavar=str(DEFAULT_PARALLEL_MIGRATIONS), type=positive_int_type,
+                        default=DEFAULT_PARALLEL_MIGRATIONS,
+                        help="Number of routers migrated at the same time.")
     parser.add_argument("-c", "--os-cloud", dest="cloud",
                         metavar="CLOUD", default=None,
                         help="Name of the cloud entry to use from clouds.yaml. If not set, connection settings "
@@ -141,7 +151,7 @@ def main(argv=None):
             distribution = RouterDistribution(
                 conn, args.agents_to_distribute, args.active_agents, args.standby_agents,
                 excluded_routers, args.sleep_timer, args.dry_run, args.router_weights,
-                args.poll_interval, args.poll_timeout, args.settle_time, args.max_failures)
+                args.poll_interval, args.poll_timeout, args.settle_time, args.max_failures, args.parallel)
             run_until_stopped(distribution, logger)
     except (RouterException, *OPENSTACK_ERRORS) as error:
         logger.error("Router distribution failed: %s", error)
