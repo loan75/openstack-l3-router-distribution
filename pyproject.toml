@@ -8,8 +8,8 @@ license = "Apache-2.0"
 
 [tool.poetry.dependencies]
 python = "^3.14"
-keystoneauth1 = "^5.17.0"
-openstacksdk = "^4.20.0"
+keystoneauth1 = "^5.20.0"
+openstacksdk = "^4.27.0"
 
 
 [build-system]
@@ -18,10 +18,10 @@ build-backend = "poetry.core.masonry.api"
 
 [dependency-groups]
 dev = [
-    "ruff (>=0.16.0,<0.17.0)",
-    "coverage (>=7.16.0,<8.0.0)",
+    "ruff (>=0.17.8,<0.18.0)",
+    "coverage (>=7.18.1,<8.0.0)",
     "pytest-cov (>=7.1.0,<8.0.0)",
-    "pre-commit (>=4.6.2,<5.0.0)"
+    "pre-commit (>=4.7.0,<5.0.0)"
 ]
 
 [tool.ruff]
