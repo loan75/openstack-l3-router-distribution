@@ -1,210 +1,204 @@
-from unittest import TestCase, mock
+import asyncio
 
-from router_distribution import router_migrator
+import requests
+from fake_neutron import FakeNeutronTestCase
+
+from router_distribution.exceptions import NoActiveAgentFound, RouterMigrationError, RouterNotFound
+from router_distribution.router_migrator import (
+    DEFAULT_POLL_INTERVAL_SECONDS,
+    DEFAULT_POLL_TIMEOUT_SECONDS,
+    DEFAULT_SETTLE_TIME_SECONDS,
+    RouterMigrator,
+)
+
+FORBIDDEN = 403, {"NeutronError": {"type": "PolicyNotAuthorized", "message": "disallowed by policy", "detail": ""}}
 
 
-@mock.patch('router_distribution.router_migrator.Connection')
-@mock.patch('router_distribution.router_migrator._log')
-class TestUtils(TestCase):
+class TestRouterMigrator(FakeNeutronTestCase):
 
-    def test_init_dry_run(self, _, __):
-        dry_run = True
-        migrator = router_migrator.RouterMigrator("conn", dry_run)
-        self.assertEqual(migrator.dry_run, dry_run)
+    def setUp(self):
+        super().setUp()
+        self.migrator = RouterMigrator(self.conn)
 
-    def test_init_conn(self, _, __):
-        conn = "conn"
-        migrator = router_migrator.RouterMigrator(conn, False)
-        self.assertEqual(migrator.conn, conn)
+    def migrate(self, *args, migrator=None):
+        return asyncio.run((migrator or self.migrator).migrate_router(*args))
 
-    def test_init_default_poll_values(self, _, __):
-        migrator = router_migrator.RouterMigrator("conn", False)
-        self.assertEqual(migrator._poll_interval,
-                         router_migrator.DEFAULT_POLL_INTERVAL_SECONDS)
-        self.assertEqual(migrator._poll_timeout,
-                         router_migrator.DEFAULT_POLL_TIMEOUT_SECONDS)
+    def fail_after(self, method, agent, duration, answer):
+        """Make the API fail for some time once it has accepted a request about an agent."""
+        start = []
 
-    def test_init_custom_poll_values(self, _, __):
-        migrator = router_migrator.RouterMigrator(
-            "conn", False, poll_interval=1, poll_timeout=5)
-        self.assertEqual(migrator._poll_interval, 1)
-        self.assertEqual(migrator._poll_timeout, 5)
+        def on_request(current_method, path):
+            if start and self.neutron.now < start[0] + duration:
+                return answer
+            if not start and current_method == method and agent in path:
+                start.append(self.neutron.now)
+            return None
+        self.neutron.on_request = on_request
 
-    def test_migrate_router_check_called(self, _, __):
-        with mock.patch('router_distribution.router_migrator.RouterMigrator.'
-                        'migrate_active_router') as mock_active_router, \
-                mock.patch('router_distribution.router_migrator.RouterMigrator.'
-                           'migrate_standby_router') as mock_standby_router:
-            target_router = "router1"
-            target_active_agent = "agent1"
-            target_standby_agents = {"agent2", "agent3"}
-            mock_active_router.return_value = False
-            mock_standby_router.return_value = False
-            result = router_migrator.RouterMigrator("conn", False).migrate_router(
-                target_router, target_active_agent, target_standby_agents)
-            mock_active_router.assert_called_once_with(
-                target_router, target_active_agent)
-            mock_standby_router.assert_called_once_with(
-                target_router, target_standby_agents)
-            self.assertFalse(result)
+    def test_init(self):
+        self.assertIs(self.migrator.conn, self.conn)
+        self.assertEqual(self.migrator._poll_interval, DEFAULT_POLL_INTERVAL_SECONDS)
+        self.assertEqual(self.migrator._poll_timeout, DEFAULT_POLL_TIMEOUT_SECONDS)
+        self.assertEqual(self.migrator._settle_time, DEFAULT_SETTLE_TIME_SECONDS)
 
-    def test_migrate_router_changed_if_either_part_changed(self, _, __):
-        with mock.patch('router_distribution.router_migrator.RouterMigrator.'
-                        'migrate_active_router') as mock_active_router, \
-                mock.patch('router_distribution.router_migrator.RouterMigrator.'
-                           'migrate_standby_router') as mock_standby_router:
-            mock_active_router.return_value = False
-            mock_standby_router.return_value = True
-            result = router_migrator.RouterMigrator("conn", False).migrate_router(
-                "router1", "agent1", {"agent2"})
-            self.assertTrue(result)
+    def test_target_is_already_standby(self):
+        router = self.neutron.add_router(self.az1_n1, [self.az2_n1])
+        self.assertTrue(self.migrate(router, self.az2_n1, [self.az1_n1]))
+        self.assert_moved(router, {"az2-n1": "active", "az1-n1": "standby"})
+        # The standby on the target is ready: it must not be rebuilt
+        self.assertEqual([method for method, _ in self.neutron.writes], ["DELETE", "POST"])
 
-    def test_migrate_active_router_dry_run(self, _, conn_mock):
-        target_router = "router1"
-        target_active_agent = "agent1"
-        migrator = router_migrator.RouterMigrator(conn_mock, True)
-        result = migrator.migrate_active_router(
-            target_router, target_active_agent)
-        conn_mock.network.get_router.assert_not_called()
-        conn_mock.network.routers_hosting_l3_agents.assert_not_called()
-        conn_mock.network.add_router_to_agent.assert_not_called()
-        conn_mock.network.remove_router_from_agent.assert_not_called()
-        self.assertTrue(result)
+    def test_target_is_not_hosting_the_router(self):
+        for poll_interval in (1, 10):
+            with self.subTest(poll_interval):
+                router = self.neutron.add_router(self.az1_n1, [self.az1_n2])
+                migrator = RouterMigrator(self.conn, poll_interval)
+                self.assertTrue(self.migrate(router, self.az2_n1, [self.az1_n1, self.az2_n2], migrator=migrator))
+                self.assert_moved(router, {"az2-n1": "active", "az1-n1": "standby", "az2-n2": "standby"})
 
-    @mock.patch('router_distribution.router_migrator.wait')
-    def test_migrate_active_router_not_dry_run(self, wait_mock, _, conn_mock):
-        target_router = "router1"
-        target_active_agent = "agent1"
+    def test_target_wins_over_the_other_standbys(self):
+        # VRRP would elect az2-n2 if it was still there
+        router = self.neutron.add_router(self.az1_n1, [self.az1_n2, self.az2_n2])
+        self.migrate(router, self.az1_n2, [self.az1_n1, self.az2_n2])
+        self.assert_moved(router, {"az1-n2": "active", "az1-n1": "standby", "az2-n2": "standby"})
 
-        openstack_router_mock = mock.MagicMock()
-        openstack_active_agent_mock = mock.MagicMock()
-        openstack_standby_agent_mock_1 = mock.MagicMock()
-        openstack_standby_agent_mock_2 = mock.MagicMock()
-        openstack_standby_agent_mock_3 = mock.MagicMock()
-        openstack_standby_agents_mock = [openstack_standby_agent_mock_1,
-                                         openstack_standby_agent_mock_2, openstack_standby_agent_mock_3]
+    def test_already_placed(self):
+        router = self.neutron.add_router(self.az1_n1, [self.az2_n1])
+        # The active agent can also be part of the standby ones
+        self.assertFalse(self.migrate(router, self.az1_n1, [self.az1_n1, self.az2_n1]))
+        self.assertEqual(self.neutron.writes, [])
 
-        conn_mock.network.get_router.return_value = openstack_router_mock
-        conn_mock.network.routers_hosting_l3_agents.side_effect = [
-            openstack_standby_agents_mock, iter([openstack_active_agent_mock])]
+    def test_only_standbys_change(self):
+        router = self.neutron.add_router(self.az1_n1, [self.az1_n2])
+        self.assertTrue(self.migrate(router, self.az1_n1, [self.az2_n1]))
+        self.assert_moved(router, {"az1-n1": "active", "az2-n1": "standby"}, outage=0)
+        # The previous standby is only removed once the new one is ready
+        self.assertEqual([method for method, _ in self.neutron.writes], ["POST", "DELETE"])
 
-        deleted_calls = [mock.call(openstack_standby_agent_mock_1.id, openstack_router_mock),
-                         mock.call(openstack_standby_agent_mock_2.id,
-                                   openstack_router_mock),
-                         mock.call(openstack_standby_agent_mock_3.id,
-                                   openstack_router_mock),
-                         mock.call(openstack_active_agent_mock.id, openstack_router_mock),]
+    def test_dead_standby_is_replaced(self):
+        router = self.neutron.add_router(self.az2_n1, [self.az1_n1])
+        self.neutron.agents[self.az1_n1]["alive"] = False
+        with self.assertLogs("router_distribution", "WARNING") as logs:
+            self.migrate(router, self.az2_n1, [self.az2_n2])
+        self.assert_moved(router, {"az2-n1": "active", "az2-n2": "standby"}, outage=0)
+        self.assertIn("Agent az1-n1 is dead", logs.output[0])
 
-        migrator = router_migrator.RouterMigrator(conn_mock, False)
-        result = migrator.migrate_active_router(
-            target_router, target_active_agent)
+    def test_no_single_active_agent(self):
+        no_active = self.neutron.add_router(None, [self.az1_n1, self.az1_n2])
+        two_actives = self.neutron.add_router(self.az1_n1, [self.az1_n2])
+        self.neutron.states[two_actives, self.az1_n2] = "active"
+        dead_active = self.neutron.add_router(self.az2_n2, [self.az1_n2])
+        self.neutron.agents[self.az2_n2]["alive"] = False
+        for router in (no_active, two_actives, dead_active):
+            with self.subTest(self.neutron.placement(router)), self.assertRaises(NoActiveAgentFound):
+                self.migrate(router, self.az2_n1, [self.az1_n1])
+        self.assertEqual(self.neutron.writes, [])
 
-        conn_mock.network.get_router.assert_called_once_with(target_router)
-        conn_mock.network.remove_router_from_agent.assert_has_calls(
-            deleted_calls)
-        conn_mock.network.routers_hosting_l3_agents.assert_called()
-        conn_mock.network.add_router_to_agent.assert_called_once_with(
-            target_active_agent, openstack_router_mock)
-        self.assertTrue(result)
+    def test_unusable_agents(self):
+        router = self.neutron.add_router(self.az1_n1, [self.az1_n2])
+        self.neutron.agents[self.az2_n1]["alive"] = False
+        self.neutron.agents[self.az2_n2]["admin_state_up"] = False
+        for active, standby in ((self.az2_n1, self.az1_n2), (self.az1_n2, self.az2_n2), (self.az1_n2, "deleted")):
+            with self.subTest(active=active, standby=standby), self.assertRaises(RouterMigrationError):
+                self.migrate(router, active, [standby])
+        self.assertEqual(self.neutron.writes, [])
 
-    @mock.patch('router_distribution.router_migrator.wait')
-    def test_migrate_active_router_already_ok(self, _, __, conn_mock):
-        target_router = "router1"
-        target_active_agent = "agent1"
+    def test_target_is_never_ready(self):
+        router = self.neutron.add_router(self.az1_n1, [self.az1_n2])
+        self.neutron.broken.add((router, self.az2_n1))
+        with self.assertRaisesRegex(RouterMigrationError, "to be ready on agents"):
+            self.migrate(router, self.az2_n1, [self.az1_n1])
+        self.assert_moved(router, {"az1-n1": "active", "az1-n2": "standby"}, outage=0)
 
-        openstack_router_mock = mock.MagicMock()
-        openstack_active_agent_mock = mock.MagicMock()
-        openstack_standby_agents_mock = []
+    def test_target_dies_before_the_switch(self):
+        router = self.neutron.add_router(self.az1_n1, [self.az1_n2, self.az2_n1])
 
-        openstack_active_agent_mock.id = "agent1"
-        conn_mock.network.get_router.return_value = openstack_router_mock
-        conn_mock.network.routers_hosting_l3_agents.side_effect = [
-            openstack_standby_agents_mock, iter([openstack_active_agent_mock])]
+        def on_request(method, path):
+            if method == "DELETE":
+                self.neutron.agents[self.az2_n1]["alive"] = False
+        self.neutron.on_request = on_request
+        with self.assertRaisesRegex(RouterMigrationError, "not ready anymore"):
+            self.migrate(router, self.az2_n1, [self.az1_n1])
+        self.assert_moved(router, {"az1-n1": "active", "az1-n2": "standby", "az2-n1": "standby"}, outage=0)
 
-        migrator = router_migrator.RouterMigrator(conn_mock, False)
-        result = migrator.migrate_active_router(
-            target_router, target_active_agent)
+    def test_active_moves_during_the_migration(self):
+        router = self.neutron.add_router(self.az1_n1, [self.az1_n2])
 
-        conn_mock.network.get_router.assert_called_once_with(target_router)
-        conn_mock.network.routers_hosting_l3_agents.assert_called()
-        conn_mock.network.remove_router_from_agent.assert_not_called()
-        conn_mock.network.add_router_to_agent.assert_not_called()
-        self.assertFalse(result)
+        def on_request(method, path):
+            if method == "DELETE" and self.az1_n2 in path:
+                self.neutron.states[router, self.az1_n1] = "standby"
+                self.neutron.states[router, self.az2_n2] = "active"
+        self.neutron.on_request = on_request
+        with self.assertRaisesRegex(RouterMigrationError, "the active instance moved"):
+            self.migrate(router, self.az2_n1, [self.az1_n1])
+        self.assertNotIn(("DELETE", f"/v2.0/agents/{self.az1_n1}/l3-routers/{router}"), self.neutron.writes)
 
-    def test_migrate_standby_router_dry_run(self, _, conn_mock):
-        target_router = "router1"
-        target_standby_agents = {"agent2", "agent3"}
-        migrator = router_migrator.RouterMigrator(conn_mock, True)
-        result = migrator.migrate_standby_router(
-            target_router, target_standby_agents)
-        conn_mock.network.get_router.assert_not_called()
-        conn_mock.network.routers_hosting_l3_agents.assert_not_called()
-        conn_mock.network.add_router_to_agent.assert_not_called()
-        conn_mock.network.remove_router_from_agent.assert_not_called()
-        self.assertTrue(result)
+    def test_target_becomes_active_by_itself(self):
+        router = self.neutron.add_router(self.az1_n1, [self.az1_n2, self.az2_n1])
 
-    @mock.patch('router_distribution.router_migrator.wait')
-    def test_migrate_standby_router_not_dry_run(self, _, __, conn_mock):
-        target_router = "router1"
-        target_standby_agents = {"agent3", "agent4", "agent5"}
+        def on_request(method, path):
+            if method == "DELETE" and self.az1_n2 in path:
+                self.neutron.active[router] = self.az2_n1
+                self.neutron.states[router, self.az1_n1] = "standby"
+                self.neutron.states[router, self.az2_n1] = "active"
+        self.neutron.on_request = on_request
+        self.migrate(router, self.az2_n1, [self.az1_n1])
+        self.assert_moved(router, {"az1-n1": "standby", "az2-n1": "active"}, outage=0)
 
-        openstack_router_mock = mock.MagicMock()
-        openstack_active_agent_mock = mock.MagicMock()
-        openstack_standby_agent_mock_1 = mock.MagicMock()
-        openstack_standby_agent_mock_2 = mock.MagicMock()
-        openstack_standby_agent_mock_3 = mock.MagicMock()
-        openstack_standby_agent_mock_1.id = "agent1"
-        openstack_standby_agent_mock_2.id = "agent2"
-        openstack_standby_agent_mock_3.id = "agent3"
-        openstack_standby_agents_mock = [openstack_standby_agent_mock_1,
-                                         openstack_standby_agent_mock_2, openstack_standby_agent_mock_3]
+    def test_target_never_becomes_active(self):
+        router = self.neutron.add_router(self.az1_n1, [self.az1_n2, self.az2_n1])
+        self.neutron._report_active = lambda router, agent: None
+        with self.assertRaisesRegex(RouterMigrationError, "to be active on agent"):
+            self.migrate(router, self.az2_n1, [self.az1_n1])
+        # The previous agents are back, and the target is kept: it may be the one that forwards the traffic
+        self.assertEqual(self.neutron.placement(router).keys(), {"az1-n1", "az1-n2", "az2-n1"})
 
-        conn_mock.network.get_router.return_value = openstack_router_mock
-        conn_mock.network.routers_hosting_l3_agents.side_effect = [
-            iter([openstack_active_agent_mock]), openstack_standby_agents_mock, mock.MagicMock()]
+    def test_new_standby_is_never_ready(self):
+        router = self.neutron.add_router(self.az1_n1, [self.az1_n2])
+        self.neutron.broken.add((router, self.az2_n2))
+        with self.assertRaisesRegex(RouterMigrationError, "to be ready on agents"):
+            self.migrate(router, self.az2_n1, [self.az2_n2])
+        self.assert_moved(router, {"az2-n1": "active", "az1-n1": "standby", "az1-n2": "standby"})
 
-        deleted_calls = [mock.call(openstack_standby_agent_mock_1.id, openstack_router_mock),
-                         mock.call(openstack_standby_agent_mock_2.id,
-                                   openstack_router_mock),]
-        added_calls = [mock.call("agent4", openstack_router_mock),
-                       mock.call("agent5", openstack_router_mock),]
+    def test_http_error_is_reported(self):
+        router = self.neutron.add_router(self.az1_n1, [self.az1_n2])
+        self.neutron.on_request = lambda method, path: FORBIDDEN if method == "POST" else None
+        with self.assertRaisesRegex(RouterMigrationError, "disallowed by policy"):
+            self.migrate(router, self.az2_n1, [self.az1_n1])
+        self.assert_moved(router, {"az1-n1": "active", "az1-n2": "standby"}, outage=0)
 
-        migrator = router_migrator.RouterMigrator(conn_mock, False)
-        result = migrator.migrate_standby_router(
-            target_router, target_standby_agents)
+    def test_short_api_outage(self):
+        for answer in (requests.exceptions.ConnectionError("down"), (502, "<html>Bad gateway</html>")):
+            with self.subTest(answer):
+                router = self.neutron.add_router(self.az1_n1, [self.az2_n1])
+                self.fail_after("DELETE", self.az1_n1, 40, answer)
+                self.migrate(router, self.az2_n1, [self.az1_n1])
+                self.assert_moved(router, {"az2-n1": "active", "az1-n1": "standby"})
 
-        conn_mock.network.get_router.assert_called_once_with(target_router)
-        conn_mock.network.remove_router_from_agent.assert_has_calls(
-            deleted_calls)
-        conn_mock.network.routers_hosting_l3_agents.assert_called()
-        conn_mock.network.add_router_to_agent.assert_has_calls(
-            added_calls, any_order=True)
-        self.assertTrue(result)
+    def test_long_api_outage(self):
+        router = self.neutron.add_router(self.az1_n1, [self.az2_n1])
+        self.fail_after("DELETE", self.az1_n1, 3600, requests.exceptions.ConnectionError("down"))
+        with self.assertLogs("router_distribution", "ERROR") as logs, self.assertRaises(RouterMigrationError):
+            self.migrate(router, self.az2_n1, [self.az1_n1])
+        self.assertIn("could not be restored", logs.output[0])
 
-    @mock.patch('router_distribution.router_migrator.wait')
-    def test_migrate_standby_router_already_ok(self, _, __, conn_mock):
-        target_router = "router1"
-        target_standby_agents = {"agent3", "agent4"}
+    def test_api_is_down_from_the_start(self):
+        router = self.neutron.add_router(self.az1_n1, [self.az2_n1])
+        self.neutron.on_request = lambda method, path: requests.exceptions.ConnectionError("down")
+        with self.assertRaises(RouterMigrationError):
+            self.migrate(router, self.az2_n1, [self.az1_n1])
+        self.assertEqual(self.neutron.writes, [])
 
-        openstack_router_mock = mock.MagicMock()
-        openstack_active_agent_mock = mock.MagicMock()
-        openstack_standby_agent_mock_1 = mock.MagicMock()
-        openstack_standby_agent_mock_2 = mock.MagicMock()
-        openstack_standby_agent_mock_1.id = "agent3"
-        openstack_standby_agent_mock_2.id = "agent4"
-        openstack_standby_agents_mock = [openstack_standby_agent_mock_1,
-                                         openstack_standby_agent_mock_2]
+    def test_router_deleted(self):
+        with self.assertRaises(RouterNotFound):
+            self.migrate("deleted", self.az2_n1, [self.az1_n1])
 
-        conn_mock.network.get_router.return_value = openstack_router_mock
-        conn_mock.network.routers_hosting_l3_agents.side_effect = [
-            iter([openstack_active_agent_mock]), openstack_standby_agents_mock, mock.MagicMock()]
+    def test_router_deleted_during_the_migration(self):
+        router = self.neutron.add_router(self.az1_n1, [self.az1_n2])
 
-        migrator = router_migrator.RouterMigrator(conn_mock, False)
-        result = migrator.migrate_standby_router(
-            target_router, target_standby_agents)
-
-        conn_mock.network.get_router.assert_called_once_with(target_router)
-        conn_mock.network.remove_router_from_agent.assert_not_called()
-        conn_mock.network.routers_hosting_l3_agents.assert_called()
-        conn_mock.network.add_router_to_agent.assert_not_called()
-        self.assertFalse(result)
+        def on_request(method, path):
+            if method == "DELETE" and router in self.neutron.routers:
+                self.neutron.delete_router(router)
+        self.neutron.on_request = on_request
+        with self.assertRaises(RouterNotFound):
+            self.migrate(router, self.az2_n1, [self.az1_n1])

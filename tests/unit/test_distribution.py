@@ -1,961 +1,321 @@
-from unittest import TestCase, mock
-
-from router_distribution import distribution
-from router_distribution.agent_inventory import L3AgentSnapshot
-from router_distribution.exceptions import NoActiveAgentAvailable
-
-
-@mock.patch('router_distribution.distribution._log')
-@mock.patch('router_distribution.distribution.AgentInventory')
-@mock.patch('router_distribution.distribution.RouterMigrator')
-class TestInitDistribution(TestCase):
-    @mock.patch('router_distribution.distribution.RouterDistribution.fill_router_to_distribute')
-    @mock.patch('router_distribution.distribution.RouterDistribution.update_target_usage_per_agent')
-    def test_distribution_init(self, update_mock, fill_mock, router_migrator_mock, agent_inventory_mock, log_mock):
-        conn_mock = mock.MagicMock()
-        agent_inventory = mock.MagicMock()
-        agent_inventory_mock.return_value = agent_inventory
-        log = mock.MagicMock()
-        log_mock.setup_logging.return_value = log
-        router_migrator = mock.MagicMock()
-        router_migrator_mock.return_value = router_migrator
-        agents_to_distribute = {"agent_ditribute_1", "agent_ditribute_2"}
-        target_active_agents = {"target_active"}
-        target_standby_agents = {"target_standby"}
-        excluded_routers = {"exclude"}
-        sleep_timer = 30
-        dry_run = True
-
-        router_distribution = distribution.RouterDistribution(conn_mock, agents_to_distribute, target_active_agents,
-                                                              target_standby_agents, excluded_routers, sleep_timer,
-                                                              dry_run)
-        agent_inventory_mock.assert_called_once_with(conn_mock, {})
-        log_mock.setup_logging.assert_called_once_with("router_distribution")
-        router_migrator_mock.assert_called_once_with(
-            conn_mock, dry_run, distribution.DEFAULT_POLL_INTERVAL_SECONDS,
-            distribution.DEFAULT_POLL_TIMEOUT_SECONDS)
-
-        update_mock.assert_called_once()
-        fill_mock.assert_called_once()
-
-        self.assertEqual(router_distribution._agent_inventory,
-                         agent_inventory_mock.return_value)
-        self.assertEqual(
-            router_distribution._agents_to_distribute, agents_to_distribute)
-        self.assertEqual(router_distribution._conn,  conn_mock)
-        self.assertEqual(
-            router_distribution._excluded_routers,  excluded_routers)
-        self.assertEqual(router_distribution._logger,
-                         log_mock.setup_logging.return_value)
-        self.assertEqual(router_distribution._router_migrator,
-                         router_migrator_mock.return_value)
-        self.assertEqual(router_distribution._router_weights, {})
-        self.assertEqual(router_distribution._routers_to_distribute,  {})
-        self.assertEqual(router_distribution._sleep_timer,  sleep_timer)
-        self.assertEqual(
-            router_distribution._target_active_agents, target_active_agents)
-        self.assertEqual(router_distribution._target_usage_per_agent,  0)
-        self.assertEqual(
-            router_distribution._target_standby_agents,  target_standby_agents)
-
-    @mock.patch('router_distribution.distribution.RouterDistribution.fill_router_to_distribute')
-    @mock.patch('router_distribution.distribution.RouterDistribution.update_target_usage_per_agent')
-    def test_distribution_init_custom_weights_and_poll(self, _, __, router_migrator_mock, agent_inventory_mock,
-                                                       log_mock):
-        conn_mock = mock.MagicMock()
-        router_weights = {"router1": 42}
-
-        router_distribution = distribution.RouterDistribution(
-            conn_mock, [], [], [], [], 30, True,
-            router_weights=router_weights, poll_interval=1, poll_timeout=5)
-
-        agent_inventory_mock.assert_called_once_with(conn_mock, router_weights)
-        router_migrator_mock.assert_called_once_with(conn_mock, True, 1, 5)
-        self.assertEqual(router_distribution._router_weights, router_weights)
-
-
-class TestDistributionOperations(TestCase):
-
-    @mock.patch('router_distribution.distribution._log')
-    @mock.patch('router_distribution.distribution.AgentInventory')
-    @mock.patch('router_distribution.distribution.RouterMigrator')
-    @mock.patch('router_distribution.distribution.RouterDistribution.fill_router_to_distribute')
-    @mock.patch('router_distribution.distribution.RouterDistribution.update_target_usage_per_agent')
-    def setUp(self, update_mock, fill_mock, router_migrator_mock, agent_inventory_mock, log_mock):
-        conn_mock = mock.MagicMock()
-        agent_inventory = mock.MagicMock()
-        agent_inventory_mock.return_value = agent_inventory
-        log = mock.MagicMock()
-        log_mock.setup_logging.return_value = log
-        router_migrator = mock.MagicMock()
-        router_migrator_mock.return_value = router_migrator
-        agents_to_distribute = [
-            "11111111-1111-1111-1111-111111111111", "33333333-3333-3333-3333-333333333333"]
-        target_active_agents = [
-            "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"]
-        target_standby_agents = [
-            "33333333-3333-3333-3333-333333333333", "44444444-4444-4444-4444-444444444444"]
-        excluded_routers = ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"]
-        sleep_timer = 30
-        dry_run = False
-
-        router1 = mock.MagicMock()
-        router2 = mock.MagicMock()
-        router3 = mock.MagicMock()
-        router4 = mock.MagicMock()
-        router1.id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
-        router2.id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
-        router3.id = "cccccccc-cccc-cccc-cccc-cccccccccccc"
-        router4.id = "dddddddd-dddd-dddd-dddd-dddddddddddd"
-        router_agent_ditribute_1 = [router1, router2]
-        router_agent_ditribute_2 = [router3, router4]
-        conn_mock.network.agent_hosted_routers.side_effect = [
-            router_agent_ditribute_1, router_agent_ditribute_2]
-
-        self.router_distribution = distribution.RouterDistribution(conn_mock, agents_to_distribute,
-                                                                   target_active_agents, target_standby_agents,
-                                                                   excluded_routers, sleep_timer, dry_run)
-
-    @mock.patch('router_distribution.distribution.time')
-    def test_sleep_if_changed_sleeps_when_changed(self, time_mock):
-        self.router_distribution._sleep_if_changed(True)
-        time_mock.sleep.assert_called_once_with(
-            self.router_distribution._sleep_timer)
-
-    @mock.patch('router_distribution.distribution.time')
-    def test_sleep_if_changed_skips_no_op(self, time_mock):
-        self.router_distribution._sleep_if_changed(False)
-        time_mock.sleep.assert_not_called()
-
-    @mock.patch('router_distribution.distribution.time')
-    def test_sleep_if_changed_skips_dry_run(self, time_mock):
-        self.router_distribution._dry_run = True
-        self.router_distribution._sleep_if_changed(True)
-        time_mock.sleep.assert_not_called()
-
-    @mock.patch('router_distribution.distribution.RouterDistribution.remove_target_active_agent')
-    @mock.patch('router_distribution.distribution.RouterDistribution.pop_routers_to_distribute')
-    @mock.patch('router_distribution.distribution.time')
-    def test_check_already_isolated_overloaded_routers_ok(self, time_mock, pop_routers_to_distribute_mock,
-                                                          remove_target_active_agent_mock):
-
-        self.router_distribution._routers_to_distribute = {
-            'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 100,
-            'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 20,
-            'cccccccc-cccc-cccc-cccc-cccccccccccc': 20,
-        }
-        self.router_distribution._target_active_agents = [
-            "11111111-1111-1111-1111-111111111111",
-            "22222222-2222-2222-2222-222222222222"]
-        self.router_distribution._target_usage_per_agent = 70
-        self.router_distribution._agent_inventory.inventory = {
-            '11111111-1111-1111-1111-111111111111': L3AgentSnapshot(
-                host="agent1",
-                active_routers={
-                    'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 100,
-                },
-                usage=100,
-            ),
-            '22222222-2222-2222-2222-222222222222': L3AgentSnapshot(
-                host="agent2",
-                active_routers={
-                    'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 20,
-                    'cccccccc-cccc-cccc-cccc-cccccccccccc': 20,
-                },
-                usage=40,
-            ),
-        }
-
-        self.router_distribution.check_already_isolated_overloaded_routers()
-
-        target_agent = "11111111-1111-1111-1111-111111111111"
-        target_router = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
-
-        self.router_distribution._router_migrator.migrate_router.assert_called_once_with(
-            target_router, target_agent, self.router_distribution._target_standby_agents)
-        self.router_distribution._agent_inventory.move_router.assert_called_once_with(
-            target_router, target_agent, self.router_distribution._target_standby_agents)
-        pop_routers_to_distribute_mock.assert_called_once_with(
-            target_router)
-        remove_target_active_agent_mock.assert_called_once_with(target_agent)
-        time_mock.sleep.assert_called_with(
-            self.router_distribution._sleep_timer)
-
-    @mock.patch('router_distribution.distribution.RouterDistribution.remove_target_active_agent')
-    @mock.patch('router_distribution.distribution.RouterDistribution.pop_routers_to_distribute')
-    @mock.patch('router_distribution.distribution.time')
-    def test_check_already_isolated_overloaded_routers_ko(self, time_mock, pop_routers_to_distribute_mock,
-                                                          remove_target_active_agent_mock):
-
-        self.router_distribution._routers_to_distribute = {
-            'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 100,
-            'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 20,
-            'cccccccc-cccc-cccc-cccc-cccccccccccc': 20,
-        }
-        self.router_distribution._target_active_agents = [
-            "11111111-1111-1111-1111-111111111111",
-            "22222222-2222-2222-2222-222222222222"]
-        self.router_distribution._target_usage_per_agent = 70
-        self.router_distribution._agent_inventory.inventory = {
-            '11111111-1111-1111-1111-111111111111': L3AgentSnapshot(
-                host="agent1",
-                active_routers={
-                    'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 100,
-                    'cccccccc-cccc-cccc-cccc-cccccccccccc': 20,
-                },
-                usage=120,
-            ),
-            '22222222-2222-2222-2222-222222222222': L3AgentSnapshot(
-                host="agent2",
-                active_routers={
-                    'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 20,
-                },
-                usage=20,
-            ),
-        }
-
-        self.router_distribution.check_already_isolated_overloaded_routers()
-
-        self.router_distribution._router_migrator.migrate_router.assert_not_called()
-        self.router_distribution._agent_inventory.move_router.assert_not_called()
-        pop_routers_to_distribute_mock.assert_not_called()
-        remove_target_active_agent_mock.assert_not_called()
-        time_mock.sleep.assert_not_called()
-
-    @mock.patch('router_distribution.distribution.RouterDistribution.pop_routers_to_distribute')
-    @mock.patch('router_distribution.distribution.time')
-    def test_check_correctly_placed_routers(self, time_mock, pop_routers_to_distribute_mock):
-
-        self.router_distribution._target_usage_per_agent = 100
-        self.router_distribution._agent_inventory.inventory = {
-            '11111111-1111-1111-1111-111111111111': L3AgentSnapshot(
-                host="agent1",
-                active_routers={
-                    'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 10,
-                    'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 10,
-                },
-            ),
-        }
-        self.router_distribution._routers_to_distribute = [
-            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"]
-
-        self.router_distribution.check_correctly_placed_routers()
-
-        pop_mock_calls = [mock.call("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
-                          mock.call("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")]
-        pop_routers_to_distribute_mock.assert_has_calls(
-            pop_mock_calls, any_order=True)
-
-        migration_standby_mock_calls = [
-            mock.call("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
-                      self.router_distribution._target_standby_agents),
-            mock.call("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
-                      self.router_distribution._target_standby_agents)
-        ]
-        self.router_distribution._router_migrator.migrate_standby_router.assert_has_calls(
-            migration_standby_mock_calls, any_order=True)
-
-        move_calls = [mock.call("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "11111111-1111-1111-1111-111111111111",
-                                self.router_distribution._target_standby_agents),
-                      mock.call("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "11111111-1111-1111-1111-111111111111",
-                                self.router_distribution._target_standby_agents)]
-        self.router_distribution._agent_inventory.move_standby_router.assert_has_calls(
-            move_calls, any_order=True)
-        time_mock.sleep.assert_called_with(
-            self.router_distribution._sleep_timer)
-
-    @mock.patch('router_distribution.distribution.RouterDistribution.pop_routers_to_distribute')
-    @mock.patch('router_distribution.distribution.time')
-    def test_check_correctly_placed_routers_too_big_routers(self, time_mock, pop_routers_to_distribute_mock):
-
-        self.router_distribution._target_usage_per_agent = 10
-        self.router_distribution._agent_inventory.inventory = {
-            '11111111-1111-1111-1111-111111111111': L3AgentSnapshot(
-                host="agent1",
-                active_routers={
-                    'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 100,
-                    'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 100,
-                },
-            ),
-        }
-
-        self.router_distribution.check_correctly_placed_routers()
-
-        pop_routers_to_distribute_mock.assert_not_called()
-        self.router_distribution._router_migrator.migrate_standby_router.assert_not_called()
-        self.router_distribution._agent_inventory.move_standby_router.assert_not_called()
-        time_mock.sleep.assert_not_called()
-
-    @mock.patch('router_distribution.distribution.RouterDistribution.pop_routers_to_distribute')
-    @mock.patch('router_distribution.distribution.time')
-    def test_check_correctly_placed_routers_exceed_usage(self, time_mock, pop_routers_to_distribute_mock):
-
-        self.router_distribution._target_usage_per_agent = 20
-        self.router_distribution._agent_inventory.inventory = {
-            '11111111-1111-1111-1111-111111111111': L3AgentSnapshot(
-                host="agent1",
-                active_routers={
-                    'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 10,
-                    'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 20,
-                    'cccccccc-cccc-cccc-cccc-cccccccccccc': 10,
-                },
-            ),
-        }
-
-        self.router_distribution.check_correctly_placed_routers()
-
-        pop_mock_calls = [mock.call("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
-                          mock.call("cccccccc-cccc-cccc-cccc-cccccccccccc")]
-        pop_routers_to_distribute_mock.assert_has_calls(
-            pop_mock_calls, any_order=True)
-
-        migrate_standby_mock_calls = [mock.call("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
-                                                self.router_distribution._target_standby_agents),
-                                      mock.call("cccccccc-cccc-cccc-cccc-cccccccccccc",
-                                                self.router_distribution._target_standby_agents)]
-        self.router_distribution._router_migrator.migrate_standby_router.assert_has_calls(
-            migrate_standby_mock_calls, any_order=True)
-
-        move_calls = [mock.call("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "11111111-1111-1111-1111-111111111111",
-                                self.router_distribution._target_standby_agents),
-                      mock.call("cccccccc-cccc-cccc-cccc-cccccccccccc", "11111111-1111-1111-1111-111111111111",
-                                self.router_distribution._target_standby_agents)]
-        self.router_distribution._agent_inventory.move_standby_router.assert_has_calls(
-            move_calls, any_order=True)
-        time_mock.sleep.assert_called_with(
-            self.router_distribution._sleep_timer)
-
-    @mock.patch('router_distribution.distribution.RouterDistribution.pop_routers_to_distribute')
-    @mock.patch('router_distribution.distribution.time')
-    def test_check_correctly_placed_routers_on_active_target(self, time_mock, pop_routers_to_distribute_mock):
-
-        self.router_distribution._target_usage_per_agent = 100
-        self.router_distribution._target_active_agents = [
-            "22222222-2222-2222-2222-222222222222"]
-        self.router_distribution._agent_inventory.inventory = {
-            '11111111-1111-1111-1111-111111111111': L3AgentSnapshot(
-                host="agent1",
-                active_routers={
-                    'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 10,
-                    'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 10,
-                },
-            ),
-            '22222222-2222-2222-2222-222222222222': L3AgentSnapshot(
-                host="agent2",
-                active_routers={
-                    'cccccccc-cccc-cccc-cccc-cccccccccccc': 10,
-                },
-            ),
-        }
-
-        self.router_distribution.check_correctly_placed_routers()
-
-        pop_routers_to_distribute_mock.assert_called_once_with(
-            'cccccccc-cccc-cccc-cccc-cccccccccccc')
-        self.router_distribution._router_migrator.migrate_standby_router.assert_called_once_with(
-            'cccccccc-cccc-cccc-cccc-cccccccccccc', self.router_distribution._target_standby_agents)
-        self.router_distribution._agent_inventory.move_standby_router.assert_called_once_with(
-            "cccccccc-cccc-cccc-cccc-cccccccccccc", "22222222-2222-2222-2222-222222222222",
-            self.router_distribution._target_standby_agents)
-        time_mock.sleep.assert_called_with(
-            self.router_distribution._sleep_timer)
-
-    @mock.patch('router_distribution.distribution.RouterDistribution.pop_routers_to_distribute')
-    @mock.patch('router_distribution.distribution.time')
-    def test_check_correctly_placed_routers_no_op_skips_sleep(self, time_mock, pop_routers_to_distribute_mock):
-        """A router already active and already standby on the right agents needs no Openstack
-        API call, so it shouldn't pay the inter-migration throttle either (see distribution.py's
-        _sleep_if_changed): this is what makes a re-run against an already-settled fleet fast.
-        """
-        self.router_distribution._router_migrator.migrate_standby_router.return_value = False
-        self.router_distribution._target_usage_per_agent = 100
-        self.router_distribution._agent_inventory.inventory = {
-            '11111111-1111-1111-1111-111111111111': L3AgentSnapshot(
-                host="agent1",
-                active_routers={
-                    'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 10,
-                },
-            ),
-        }
-
-        self.router_distribution.check_correctly_placed_routers()
-
-        pop_routers_to_distribute_mock.assert_called_once_with(
-            'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa')
-        self.router_distribution._agent_inventory.move_standby_router.assert_called_once_with(
-            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "11111111-1111-1111-1111-111111111111",
-            self.router_distribution._target_standby_agents)
-        time_mock.sleep.assert_not_called()
-
-    @mock.patch('router_distribution.distribution.time')
-    def test_distribute_leftover_routers(self, time_mock):
-        def pop_routers_to_distribute(router):
-            self.router_distribution._routers_to_distribute.pop(router)
-        self.router_distribution.pop_routers_to_distribute = mock.MagicMock(
-            side_effect=pop_routers_to_distribute)
-
-        self.router_distribution._routers_to_distribute = {
-            'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 20,
-            'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 100,
-        }
-        self.router_distribution._target_active_agents = [
-            "33333333-3333-3333-3333-333333333333",
-            "44444444-4444-4444-4444-444444444444"]
-        self.router_distribution._target_usage_per_agent = 200
-        self.router_distribution._agent_inventory.inventory = {
-            '11111111-1111-1111-1111-111111111111': L3AgentSnapshot(
-                host="agent1",
-                active_routers={
-                    'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 20,
-                    'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 100,
-                    'dddddddd-dddd-dddd-dddd-dddddddddddd': 100,
-                },
-                usage=220,
-            ),
-            '33333333-3333-3333-3333-333333333333': L3AgentSnapshot(
-                host="agent3",
-                active_routers={
-                    'cccccccc-cccc-cccc-cccc-cccccccccccc': 100,
-                },
-                usage=100,
-            ),
-            '44444444-4444-4444-4444-444444444444': L3AgentSnapshot(
-                host="agent4",
-                active_routers={
-                    'eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee': 80,
-                },
-                usage=80,
-            ),
-        }
-
-        self.router_distribution.distribute_leftover_routers()
-
-        move_calls = [
-            mock.call(
-                router, "44444444-4444-4444-4444-444444444444", self.router_distribution._target_standby_agents)
-            for router in self.router_distribution._routers_to_distribute]
-
-        pop_calls = [
-            mock.call(router)
-            for router in self.router_distribution._routers_to_distribute]
-
-        self.router_distribution._router_migrator.migrate_router.assert_has_calls(
-            move_calls)
-        self.router_distribution._agent_inventory.move_router.assert_has_calls(
-            move_calls)
-        self.router_distribution.pop_routers_to_distribute.assert_has_calls(
-            pop_calls)
-        time_mock.sleep.assert_called_with(
-            self.router_distribution._sleep_timer)
-
-    def test_distribute_leftover_routers_no_active_agent_left(self):
-        self.router_distribution._routers_to_distribute = {
-            'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 20,
-        }
-        self.router_distribution._target_active_agents = []
-
-        with self.assertRaises(NoActiveAgentAvailable):
-            self.router_distribution.distribute_leftover_routers()
-
-        self.router_distribution._router_migrator.migrate_router.assert_not_called()
-        self.router_distribution._agent_inventory.move_router.assert_not_called()
-
-    @mock.patch('router_distribution.distribution.time')
-    def test_evacuate_agent(self, time_mock):
-        evacuated_agent = "11111111-1111-1111-1111-111111111111"
-        self.router_distribution._target_active_agents = [
-            "22222222-2222-2222-2222-222222222222", "33333333-3333-3333-3333-333333333333"]
-        self.router_distribution._agent_inventory.inventory = {
-            '11111111-1111-1111-1111-111111111111': L3AgentSnapshot(
-                host="agent1",
-                active_routers={
-                    'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 10,
-                    'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 10,
-                    'dddddddd-dddd-dddd-dddd-dddddddddddd': 10,
-                },
-            ),
-            '22222222-2222-2222-2222-222222222222': L3AgentSnapshot(
-                host="agent2",
-                active_routers={
-                    'cccccccc-cccc-cccc-cccc-cccccccccccc': 10,
-                },
-            ),
-            '33333333-3333-3333-3333-333333333333': L3AgentSnapshot(
-                host="agent3",
-                active_routers={},
-            ),
-        }
-
-        self.router_distribution.evacuate_agent(evacuated_agent)
-
-        migrate_router_calls = [mock.call(
-            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", mock.ANY, self.router_distribution._target_standby_agents),
-            mock.call(
-            "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", mock.ANY, self.router_distribution._target_standby_agents),
-            mock.call(
-            "dddddddd-dddd-dddd-dddd-dddddddddddd", mock.ANY, self.router_distribution._target_standby_agents)]
-        self.router_distribution._router_migrator.migrate_router.assert_has_calls(
-            migrate_router_calls, any_order=True)
-        self.router_distribution._agent_inventory.move_router.assert_has_calls(
-            migrate_router_calls, any_order=True)
-        time_mock.sleep.assert_called_with(
-            self.router_distribution._sleep_timer)
-
-    @mock.patch('router_distribution.distribution.time')
-    def test_evacuate_agent_with_exclusion(self, time_mock):
-        evacuated_agent = "11111111-1111-1111-1111-111111111111"
-        exclude_router = ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
-                          "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"]
-
-        self.router_distribution._target_active_agents = [
-            "22222222-2222-2222-2222-222222222222", "33333333-3333-3333-3333-333333333333"]
-        self.router_distribution._agent_inventory.inventory = {
-            '11111111-1111-1111-1111-111111111111': L3AgentSnapshot(
-                host="agent1",
-                active_routers={
-                    'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 10,
-                    'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 10,
-                    'dddddddd-dddd-dddd-dddd-dddddddddddd': 10,
-                },
-            ),
-            '22222222-2222-2222-2222-222222222222': L3AgentSnapshot(
-                host="agent2",
-                active_routers={
-                    'cccccccc-cccc-cccc-cccc-cccccccccccc': 10,
-                },
-            ),
-            '33333333-3333-3333-3333-333333333333': L3AgentSnapshot(
-                host="agent3",
-                active_routers={},
-            ),
-        }
-
-        self.router_distribution.evacuate_agent(
-            evacuated_agent, exclude_router)
-
-        self.router_distribution._router_migrator.migrate_router.assert_called_once_with(
-            "dddddddd-dddd-dddd-dddd-dddddddddddd", mock.ANY, self.router_distribution._target_standby_agents)
-        self.router_distribution._agent_inventory.move_router.assert_called_once_with(
-            "dddddddd-dddd-dddd-dddd-dddddddddddd", mock.ANY, self.router_distribution._target_standby_agents)
-        time_mock.sleep.assert_called_once_with(
-            self.router_distribution._sleep_timer)
-
-    @mock.patch('router_distribution.distribution.RouterDistribution.pop_routers_to_distribute')
-    @mock.patch('router_distribution.distribution.time')
-    def test_fill_agent(self, time_mock, pop_routers_to_distribute_mock):
-
-        self.router_distribution._routers_to_distribute = {
-            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa": 10}
-        self.router_distribution._target_active_agents = [
-            "33333333-3333-3333-3333-333333333333"]
-        self.router_distribution._target_usage_per_agent = 100
-        self.router_distribution._agent_inventory.inventory = {
-            '11111111-1111-1111-1111-111111111111': L3AgentSnapshot(
-                host="agent1",
-                active_routers={
-                    'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 10,
-                    'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 10,
-                    'dddddddd-dddd-dddd-dddd-dddddddddddd': 10,
-                },
-            ),
-            '22222222-2222-2222-2222-222222222222': L3AgentSnapshot(
-                host="agent2",
-                active_routers={
-                    'cccccccc-cccc-cccc-cccc-cccccccccccc': 10,
-                },
-            ),
-            '33333333-3333-3333-3333-333333333333': L3AgentSnapshot(
-                host="agent3",
-                active_routers={},
-                usage=0,
-            ),
-        }
-
-        result = self.router_distribution.fill_agent()
-
-        self.assertTrue(result)
-
-        self.router_distribution._router_migrator.migrate_router.assert_called_once_with(
-            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "33333333-3333-3333-3333-333333333333",
-            self.router_distribution._target_standby_agents)
-        self.router_distribution._agent_inventory.move_router.assert_called_once_with(
-            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "33333333-3333-3333-3333-333333333333",
-            self.router_distribution._target_standby_agents)
-        pop_routers_to_distribute_mock.assert_called_once_with(
-            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
-        time_mock.sleep.assert_called_with(
-            self.router_distribution._sleep_timer)
-
-    @mock.patch('router_distribution.distribution.RouterDistribution.pop_routers_to_distribute')
-    @mock.patch('router_distribution.distribution.time')
-    def test_fill_agent_big_router(self, time_mock, pop_routers_to_distribute_mock):
-
-        self.router_distribution._routers_to_distribute = {
-            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa": 100}
-        self.router_distribution._target_active_agents = [
-            "33333333-3333-3333-3333-333333333333"]
-        self.router_distribution._target_usage_per_agent = 10
-        self.router_distribution._agent_inventory.inventory = {
-            '11111111-1111-1111-1111-111111111111': L3AgentSnapshot(
-                host="agent1",
-                active_routers={
-                    'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 100,
-                    'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 100,
-                    'dddddddd-dddd-dddd-dddd-dddddddddddd': 100,
-                },
-            ),
-            '22222222-2222-2222-2222-222222222222': L3AgentSnapshot(
-                host="agent2",
-                active_routers={
-                    'cccccccc-cccc-cccc-cccc-cccccccccccc': 100,
-                },
-            ),
-            '33333333-3333-3333-3333-333333333333': L3AgentSnapshot(
-                host="agent3",
-                active_routers={},
-                usage=0,
-            ),
-        }
-
-        result = self.router_distribution.fill_agent()
-
-        self.assertFalse(result)
-
-        self.router_distribution._router_migrator.migrate_router.assert_not_called()
-        self.router_distribution._agent_inventory.move_router.assert_not_called()
-        pop_routers_to_distribute_mock.assert_not_called()
-        time_mock.sleep.assert_not_called()
-
-    @mock.patch('router_distribution.distribution.RouterDistribution.pop_routers_to_distribute')
-    @mock.patch('router_distribution.distribution.time')
-    def test_fill_agent_full(self, time_mock, pop_routers_to_distribute_mock):
-
-        self.router_distribution._routers_to_distribute = {
-            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa": 100}
-        self.router_distribution._target_active_agents = [
-            "33333333-3333-3333-3333-333333333333"]
-        self.router_distribution._target_usage_per_agent = 10
-        self.router_distribution._agent_inventory.inventory = {
-            '11111111-1111-1111-1111-111111111111': L3AgentSnapshot(
-                host="agent1",
-                active_routers={
-                    'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 100,
-                    'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 100,
-                    'dddddddd-dddd-dddd-dddd-dddddddddddd': 100,
-                },
-            ),
-            '33333333-3333-3333-3333-333333333333': L3AgentSnapshot(
-                host="agent3",
-                active_routers={
-                    'cccccccc-cccc-cccc-cccc-cccccccccccc': 100,
-                },
-                usage=100,
-            ),
-        }
-
-        result = self.router_distribution.fill_agent()
-
-        self.assertFalse(result)
-
-        self.router_distribution._router_migrator.migrate_router.assert_not_called()
-        self.router_distribution._agent_inventory.move_router.assert_not_called()
-        pop_routers_to_distribute_mock.assert_not_called()
-        time_mock.sleep.assert_not_called()
-
-    def test_fill_router_to_distribute(self):
-
-        self.router_distribution.fill_router_to_distribute()
-
-        exclude_calls = [
-            mock.call(agent) for agent in self.router_distribution._agents_to_distribute]
-        self.router_distribution._conn.network.agent_hosted_routers.assert_has_calls(
-            exclude_calls)
-
-    @mock.patch('router_distribution.distribution.RouterDistribution.evacuate_agent')
-    @mock.patch('router_distribution.distribution.RouterDistribution.remove_target_active_agent')
-    @mock.patch('router_distribution.distribution.RouterDistribution.pop_routers_to_distribute')
-    @mock.patch('router_distribution.distribution.time')
-    @mock.patch('router_distribution.distribution.NoTargetEvacuationFound')
-    def test_isolate_overloaded_routers_ok(self, exception_mock, time_mock, pop_routers_to_distribute_mock,
-                                           remove_target_active_agent_mock, evacuate_agent_mock):
-
-        self.router_distribution._excluded_routers = []
-        self.router_distribution._routers_to_distribute = {
-            'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 100,
-            'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 20,
-            'cccccccc-cccc-cccc-cccc-cccccccccccc': 20,
-            'dddddddd-dddd-dddd-dddd-dddddddddddd': 20,
-            'ffffffff-ffff-ffff-ffff-ffffffffffff': 20,
-        }
-        self.router_distribution._target_active_agents = [
-            "11111111-1111-1111-1111-111111111111",
-            "22222222-2222-2222-2222-222222222222"]
-        self.router_distribution._target_usage_per_agent = 90
-        self.router_distribution._agent_inventory.inventory = {
-            '11111111-1111-1111-1111-111111111111': L3AgentSnapshot(
-                host="agent1",
-                active_routers={
-                    'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 100,
-                    'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 20,
-                },
-                usage=120,
-            ),
-            '22222222-2222-2222-2222-222222222222': L3AgentSnapshot(
-                host="agent2",
-                active_routers={
-                    'cccccccc-cccc-cccc-cccc-cccccccccccc': 20,
-                    'dddddddd-dddd-dddd-dddd-dddddddddddd': 20,
-                    'ffffffff-ffff-ffff-ffff-ffffffffffff': 20,
-                },
-                usage=60,
-            ),
-        }
-
-        self.router_distribution.isolate_overloaded_routers()
-
-        evacuate_agent_mock.assert_called_once_with(
-            "11111111-1111-1111-1111-111111111111", ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"])
-        self.router_distribution._router_migrator.migrate_router.assert_called_once_with(
-            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "11111111-1111-1111-1111-111111111111",
-            self.router_distribution._target_standby_agents)
-        self.router_distribution._agent_inventory.move_router.assert_called_once_with(
-            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "11111111-1111-1111-1111-111111111111",
-            self.router_distribution._target_standby_agents)
-        pop_routers_to_distribute_mock.assert_called_once_with(
-            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
-        remove_target_active_agent_mock.assert_called_once_with(
-            "11111111-1111-1111-1111-111111111111")
-        time_mock.sleep.assert_called_with(
-            self.router_distribution._sleep_timer)
-
-    @mock.patch('router_distribution.distribution.RouterDistribution.evacuate_agent')
-    @mock.patch('router_distribution.distribution.RouterDistribution.remove_target_active_agent')
-    @mock.patch('router_distribution.distribution.RouterDistribution.pop_routers_to_distribute')
-    @mock.patch('router_distribution.distribution.time')
-    @mock.patch('router_distribution.distribution.NoTargetEvacuationFound')
-    def test_isolate_overloaded_routers_not_trigger(self, exception_mock, time_mock, pop_routers_to_distribute_mock,
-                                                    remove_target_active_agent_mock, evacuate_agent_mock):
-
-        self.router_distribution._excluded_routers = []
-        self.router_distribution._routers_to_distribute = {
-            'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 10,
-            'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 10,
-            'cccccccc-cccc-cccc-cccc-cccccccccccc': 10,
-            'dddddddd-dddd-dddd-dddd-dddddddddddd': 10,
-            'ffffffff-ffff-ffff-ffff-ffffffffffff': 10,
-        }
-        self.router_distribution._target_active_agents = [
-            "11111111-1111-1111-1111-111111111111",
-            "22222222-2222-2222-2222-222222222222"]
-        self.router_distribution._target_usage_per_agent = 25
-        self.router_distribution._agent_inventory.inventory = {
-            '11111111-1111-1111-1111-111111111111': L3AgentSnapshot(
-                host="agent1",
-                active_routers={
-                    'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 10,
-                    'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 10,
-                },
-                usage=20,
-            ),
-            '22222222-2222-2222-2222-222222222222': L3AgentSnapshot(
-                host="agent2",
-                active_routers={
-                    'cccccccc-cccc-cccc-cccc-cccccccccccc': 10,
-                    'dddddddd-dddd-dddd-dddd-dddddddddddd': 10,
-                    'ffffffff-ffff-ffff-ffff-ffffffffffff': 10,
-                },
-                usage=30,
-            ),
-        }
-
-        self.router_distribution.isolate_overloaded_routers()
-
-        evacuate_agent_mock.assert_not_called()
-        self.router_distribution._router_migrator.migrate_router.assert_not_called()
-        self.router_distribution._agent_inventory.move_router.assert_not_called()
-        pop_routers_to_distribute_mock.assert_not_called()
-        remove_target_active_agent_mock.assert_not_called()
-        time_mock.sleep.assert_not_called()
-
-    @mock.patch('router_distribution.distribution.NoTargetEvacuationFound')
-    def test_isolate_overloaded_routers_except(self, exception_mock):
-
-        self.router_distribution._excluded_routers = [
-            'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', 'ffffffff-ffff-ffff-ffff-ffffffffffff']
-        self.router_distribution._routers_to_distribute = {
-            'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 100,
-            'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 20,
-            'cccccccc-cccc-cccc-cccc-cccccccccccc': 20,
-            'dddddddd-dddd-dddd-dddd-dddddddddddd': 20,
-            'ffffffff-ffff-ffff-ffff-ffffffffffff': 20,
-        }
-        self.router_distribution._target_active_agents = [
-            "11111111-1111-1111-1111-111111111111",
-            "22222222-2222-2222-2222-222222222222"]
-        self.router_distribution._target_usage_per_agent = 90
-        self.router_distribution._agent_inventory.inventory = {
-            '11111111-1111-1111-1111-111111111111': L3AgentSnapshot(
-                host="agent1",
-                active_routers={
-                    'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 100,
-                    'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 20,
-                },
-                usage=120,
-            ),
-            '22222222-2222-2222-2222-222222222222': L3AgentSnapshot(
-                host="agent2",
-                active_routers={
-                    'cccccccc-cccc-cccc-cccc-cccccccccccc': 20,
-                    'dddddddd-dddd-dddd-dddd-dddddddddddd': 20,
-                    'ffffffff-ffff-ffff-ffff-ffffffffffff': 20,
-                },
-                usage=60,
-            ),
-        }
-
-        exception_mock.side_effect = Exception
-
-        with self.assertRaises(Exception):  # noqa: B017 - verifying propagation, not a specific exception type
-            self.router_distribution.isolate_overloaded_routers()
-
-    def test_pop_routers_to_distribute(self):
-        router = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
-        self.router_distribution._routers_to_distribute = {router: 100}
-
-        self.assertTrue(
-            router in self.router_distribution._routers_to_distribute)
-        self.router_distribution.pop_routers_to_distribute(router)
-        self.assertTrue(
-            router not in self.router_distribution._routers_to_distribute)
-
-    @mock.patch('router_distribution.distribution.RouterDistribution.update_target_usage_per_agent')
-    def test_remove_target_active_agent(self, update_mock):
-
-        self.router_distribution._target_active_agents = [
-            "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"]
-        agent = "11111111-1111-1111-1111-111111111111"
-
-        self.assertTrue(
-            agent in self.router_distribution._target_active_agents)
-
-        self.router_distribution.remove_target_active_agent(agent)
-
-        update_mock.assert_called_once()
-        self.assertFalse(
-            agent in self.router_distribution._target_active_agents)
-
-    @mock.patch('router_distribution.distribution.RouterDistribution.check_already_isolated_overloaded_routers')
-    @mock.patch('router_distribution.distribution.RouterDistribution.isolate_overloaded_routers')
-    @mock.patch('router_distribution.distribution.RouterDistribution.check_correctly_placed_routers')
-    @mock.patch('router_distribution.distribution.RouterDistribution.fill_agent')
-    @mock.patch('router_distribution.distribution.RouterDistribution.distribute_leftover_routers')
-    def test_run_distribution_without_leftover(self, distribute_leftover_routers_mock, fill_agent_mock,
-                                               check_correctly_placed_routers_mock, isolate_overloaded_routers_mock,
-                                               check_already_isolated_overloaded_routers):
-
-        def pop_fill_agent_mock():
-            self.router_distribution._routers_to_distribute.popitem()
-            return True
-        fill_agent_mock.side_effect = pop_fill_agent_mock
-
-        self.router_distribution._routers_to_distribute = {
-            'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 20,
-            'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 20,
-            'cccccccc-cccc-cccc-cccc-cccccccccccc': 20,
-            'dddddddd-dddd-dddd-dddd-dddddddddddd': 20,
-            'ffffffff-ffff-ffff-ffff-ffffffffffff': 20,
-        }
-        int_routers_to_move = len(
-            self.router_distribution._routers_to_distribute)
-        fill_agent_mock.return_value = True
-
-        self.router_distribution.run_distribution()
-
-        check_already_isolated_overloaded_routers.assert_called_once()
-        isolate_overloaded_routers_mock.assert_called_once()
-        check_correctly_placed_routers_mock.assert_called_once()
-        self.assertEqual(fill_agent_mock.call_count, int_routers_to_move)
-        self.assertEqual(
-            distribute_leftover_routers_mock.call_count, 0)
-
-    @mock.patch('router_distribution.distribution.RouterDistribution.check_already_isolated_overloaded_routers')
-    @mock.patch('router_distribution.distribution.RouterDistribution.isolate_overloaded_routers')
-    @mock.patch('router_distribution.distribution.RouterDistribution.check_correctly_placed_routers')
-    @mock.patch('router_distribution.distribution.RouterDistribution.fill_agent')
-    @mock.patch('router_distribution.distribution.RouterDistribution.distribute_leftover_routers')
-    def test_run_distribution_with_leftover(self, distribute_leftover_routers_mock, fill_agent_mock,
-                                            check_correctly_placed_routers_mock, isolate_overloaded_routers_mock,
-                                            check_already_isolated_overloaded_routers):
-
-        def pop_fill_agent_mock():
-            if len(self.router_distribution._routers_to_distribute) > 1:
-                self.router_distribution._routers_to_distribute.popitem()
-                return True
-            else:
-                return False
-
-        fill_agent_mock.side_effect = pop_fill_agent_mock
-
-        def pop_distribute_leftover_routers_mock():
-            self.router_distribution._routers_to_distribute.popitem()
-
-        distribute_leftover_routers_mock.side_effect = pop_distribute_leftover_routers_mock
-
-        self.router_distribution._routers_to_distribute = {
-            'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 20,
-            'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 20,
-            'cccccccc-cccc-cccc-cccc-cccccccccccc': 20,
-            'dddddddd-dddd-dddd-dddd-dddddddddddd': 20,
-            'ffffffff-ffff-ffff-ffff-ffffffffffff': 20,
-        }
-        int_routers_to_move = len(
-            self.router_distribution._routers_to_distribute)
-        fill_agent_mock.return_value = True
-
-        self.router_distribution.run_distribution()
-
-        check_already_isolated_overloaded_routers.assert_called_once()
-        isolate_overloaded_routers_mock.assert_called_once()
-        check_correctly_placed_routers_mock.assert_called_once()
-        self.assertEqual(fill_agent_mock.call_count, int_routers_to_move)
-        self.assertEqual(
-            distribute_leftover_routers_mock.call_count, 1)
-
-    def test_update_target_usage_per_agent(self):
-        self.router_distribution._target_usage_per_agent = 0
-        self.router_distribution._routers_to_distribute = {
-            'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 100,
-            'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 20,
-        }
-        self.router_distribution._target_active_agents = [
-            "11111111-1111-1111-1111-111111111111",
-            "22222222-2222-2222-2222-222222222222"
-        ]
-
-        self.assertEqual(self.router_distribution._target_usage_per_agent, 0)
-        self.router_distribution.update_target_usage_per_agent()
-        self.assertEqual(self.router_distribution._target_usage_per_agent, 60)
-
-    def test_update_target_usage_per_agent_no_router(self):
-        self.router_distribution._target_usage_per_agent = 10
-        self.router_distribution._routers_to_distribute = {}
-        self.router_distribution._target_active_agents = [
-            "11111111-1111-1111-1111-111111111111",
-            "22222222-2222-2222-2222-222222222222"
-        ]
-
-        self.assertEqual(self.router_distribution._target_usage_per_agent, 10)
-        self.router_distribution.update_target_usage_per_agent()
-        self.assertEqual(self.router_distribution._target_usage_per_agent, 0)
-
-    def test_update_target_usage_per_agent_no_agent(self):
-        self.router_distribution._target_usage_per_agent = 10
-        self.router_distribution._routers_to_distribute = {
-            'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa': 100,
-            'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb': 20,
-        }
-        self.router_distribution._target_active_agents = []
-
-        self.assertEqual(self.router_distribution._target_usage_per_agent, 10)
-        self.router_distribution.update_target_usage_per_agent()
-        self.assertEqual(self.router_distribution._target_usage_per_agent, 0)
+"""Whole distributions, from the inventory to the final report, against a stateful fake of Neutron."""
+import asyncio
+
+import requests
+from fake_neutron import FakeNeutronTestCase
+
+from router_distribution.distribution import RouterDistribution
+from router_distribution.exceptions import DistributionIncomplete, InvalidAgentError
+
+
+class TestDistributionScenarios(FakeNeutronTestCase):
+
+    def build(self, distribute, active, standby, excluded=(), dry_run=False, weights=None, **kwargs):
+        return RouterDistribution(self.conn, distribute, active, standby, set(excluded), 10, dry_run, weights, **kwargs)
+
+    def test_switch_to_another_az(self):
+        routers = [self.neutron.add_router(self.az1_n1, [self.az2_n1]) for _ in range(4)]
+        self.build([self.az1_n1, self.az1_n2], [self.az2_n1, self.az2_n2],
+                   [self.az1_n1, self.az1_n2]).run_distribution()
+        actives = []
+        for router in routers:
+            placement = self.neutron.placement(router)
+            actives += [host for host, state in placement.items() if state == "active"]
+            self.assert_moved(router, {actives[-1]: "active", "az1-n1": "standby", "az1-n2": "standby"})
+        self.assertCountEqual(actives, ["az2-n1", "az2-n1", "az2-n2", "az2-n2"])
+
+        # Running it again has nothing to do, so it doesn't sleep either
+        self.neutron.requests.clear()
+        start = self.neutron.now
+        self.build([self.az2_n1, self.az2_n2], [self.az2_n1, self.az2_n2],
+                   [self.az1_n1, self.az1_n2]).run_distribution()
+        self.assertEqual(self.neutron.writes, [])
+        self.assertLess(self.neutron.now - start, 5)
+
+    def test_dry_run_shows_the_plan(self):
+        moved = self.neutron.add_router(self.az1_n1, [self.az1_n2])
+        new_standby = self.neutron.add_router(self.az2_n1, [self.az2_n2])
+        self.neutron.add_router(self.az2_n2, [self.az1_n1])
+        agents = [self.az1_n1, self.az2_n1, self.az2_n2], [self.az2_n1, self.az2_n2], [self.az1_n1]
+        weights = {moved: 2, new_standby: 1}
+        with self.assertLogs("router_distribution") as logs:
+            self.build(*agents, dry_run=True, weights=weights).run_distribution()
+        self.assertEqual(self.neutron.writes, [])
+        output = "\n".join(logs.output)
+        self.assertIn(f"Router {moved} (usage: 2): active on az2-n1, standby on az1-n1 "
+                      "(now az1-n1: active, az1-n2: standby)", output)
+        self.assertIn("3 routers to distribute: 1 will change of active agent, 1 only of standby agents and 1 are "
+                      "already correctly placed", output)
+        expected_state = logs.output[-1]
+        self.assertIn(f"On az2-n1 ({self.az2_n1}) we got 2 active routers and 0 standby routers! The usage is 3.00",
+                      expected_state)
+
+        # The real run does what the dry-run announced
+        with self.assertLogs("router_distribution") as logs:
+            self.build(*agents, weights=weights).run_distribution()
+        self.assertIn(expected_state, logs.output)
+
+    def test_parallel_migrations(self):
+        durations = {}
+        for parallel in (1, 3):
+            routers = [self.neutron.add_router(self.az1_n1, [self.az1_n2]) for _ in range(6)]
+            distribution = self.build([self.az1_n1], [self.az2_n1, self.az2_n2], [self.az1_n1], parallel=parallel)
+            migrate_router, running, peak = distribution._router_migrator.migrate_router, set(), []
+
+            async def spy(router, *args, migrate_router=migrate_router, running=running, peak=peak):
+                running.add(router)
+                peak.append(len(running))
+                try:
+                    return await migrate_router(router, *args)
+                finally:
+                    running.remove(router)
+            distribution._router_migrator.migrate_router = spy
+            start = self.neutron.now
+            distribution.run_distribution()
+            durations[parallel] = self.neutron.now - start
+            self.assertEqual(max(peak), parallel)
+            for router in routers:
+                target = self.neutron.agents[self.neutron.active[router]]["host"]
+                self.assert_moved(router, {target: "active", "az1-n1": "standby"})
+                self.neutron.delete_router(router)
+        self.assertLess(durations[3], durations[1] / 2)
+
+    def test_throttle(self):
+        for _ in range(4):
+            self.neutron.add_router(self.az1_n1, [self.az1_n2])
+        distribution = self.build([self.az1_n1], [self.az2_n1], [self.az1_n2])
+        starts = []
+
+        async def migrate_router(*args):
+            starts.append(self.neutron.now)
+            if len(starts) == 3:
+                asyncio.get_running_loop().call_later(4, distribution.request_stop)
+            return len(starts) != 2  # nothing to do for the second one
+        distribution._router_migrator.migrate_router = migrate_router
+        with self.assertRaisesRegex(DistributionIncomplete, "1 were not processed"):
+            distribution.run_distribution()
+        self.assertAlmostEqual(starts[1] - starts[0], 10)
+        self.assertAlmostEqual(starts[2] - starts[1], 0)
+        self.assertLess(self.neutron.now - starts[2], 6)
+
+    def test_correctly_placed_routers_are_not_checked_again(self):
+        for _ in range(3):
+            self.neutron.add_router(self.az2_n1, [self.az1_n1])
+        self.build([self.az2_n1], [self.az2_n1], [self.az1_n1]).run_distribution()
+        # Only the inventories: agents, routers, and the agents of each router
+        self.assertEqual(sum("/v2.0/" in path for _, path in self.neutron.requests), 2 * (2 + 3))
+
+    def test_excluded_and_out_of_scope_routers_are_left_as_is(self):
+        excluded = self.neutron.add_router(self.az2_n1, [self.az1_n1])
+        out_of_scope = [self.neutron.add_router(self.az2_n1, [self.az2_n2]) for _ in range(2)]
+        routers = [self.neutron.add_router(self.az1_n1, [self.az1_n2]) for _ in range(3)]
+        self.build([self.az1_n1], [self.az2_n1, self.az2_n2], [self.az1_n2], [excluded]).run_distribution()
+        self.assert_moved(excluded, {"az2-n1": "active", "az1-n1": "standby"}, outage=0)
+        for router in out_of_scope:
+            self.assert_moved(router, {"az2-n1": "active", "az2-n2": "standby"}, outage=0)
+        # Their usage is taken into account: az2-n1 already has 3 routers
+        for router in routers:
+            self.assert_moved(router, {"az2-n2": "active", "az1-n2": "standby"})
+
+    def test_usage_of_the_routers_left_as_is(self):
+        excluded = self.neutron.add_router(self.az2_n1, [self.az1_n1])
+        routers = [self.neutron.add_router(self.az1_n1, [self.az1_n2]) for _ in range(3)]
+        weights = {excluded: 10, routers[0]: 3, routers[1]: 1, routers[2]: 1}
+        self.build([self.az1_n1], [self.az2_n1, self.az2_n2], [self.az1_n1], [excluded],
+                   weights=weights).run_distribution()
+        # az2-n1 already has more than its share, and the first router doesn't need az2-n2 for itself
+        self.assertEqual([self.neutron.active[router] for router in routers], [self.az2_n2] * 3)
+
+    def test_out_of_scope_routers_are_not_evacuated(self):
+        big = self.neutron.add_router(self.az1_n1, [self.az1_n2])
+        out_of_scope = [self.neutron.add_router(agent, [self.az1_n2]) for agent in (self.az2_n1, self.az2_n2)]
+        self.build([self.az1_n1], [self.az2_n1, self.az2_n2], [self.az1_n2],
+                   weights={big: 100, out_of_scope[0]: 2, out_of_scope[1]: 1}).run_distribution()
+        self.assert_moved(big, {"az2-n2": "active", "az1-n2": "standby"})
+        self.assert_moved(out_of_scope[0], {"az2-n1": "active", "az1-n2": "standby"}, outage=0)
+        self.assert_moved(out_of_scope[1], {"az2-n2": "active", "az1-n2": "standby"}, outage=0)
+
+    def test_overloaded_router_is_isolated(self):
+        big = self.neutron.add_router(self.az2_n1, [self.az1_n1])
+        small = [self.neutron.add_router(self.az2_n1, [self.az1_n1]) for _ in range(2)]
+        weights = {big: 100, small[0]: 1, small[1]: 1}
+        self.build([self.az2_n1], [self.az2_n1, self.az2_n2], [self.az1_n1], weights=weights).run_distribution()
+        self.assertEqual(self.neutron.active[big], self.az2_n2)
+        self.assertEqual([self.neutron.active[router] for router in small], [self.az2_n1] * 2)
+
+        # It stays there the next time
+        self.neutron.requests.clear()
+        self.build([self.az2_n1, self.az2_n2], [self.az2_n1, self.az2_n2], [self.az1_n1],
+                   weights=weights).run_distribution()
+        self.assertEqual(self.neutron.writes, [])
+
+    def test_invalid_agents(self):
+        self.neutron.add_router(self.az1_n1, [self.az1_n2])
+        self.neutron.agents[self.az2_n2]["alive"] = False
+        for agents in ((["typo"], [self.az2_n1], [self.az1_n2]), ([self.az1_n1], ["typo"], [self.az1_n2]),
+                       ([self.az1_n1], [self.az2_n1], ["typo"]), ([self.az1_n1], [self.az2_n2], [self.az1_n2]),
+                       ([self.az1_n1], [self.az2_n1], [self.az2_n2])):
+            with self.subTest(agents), self.assertRaisesRegex(InvalidAgentError, "typo|az2-n2"):
+                self.build(*agents, dry_run=True)
+
+    def test_suspicious_input(self):
+        self.neutron.add_router(self.az1_n1, [self.az2_n1])
+        with self.assertLogs("router_distribution", "WARNING") as logs:
+            self.build([self.az1_n1], [self.az2_n1], [self.az2_n1], ["typo"])
+        self.assertIn("will have no standby at all", logs.output[0])
+        self.assertIn("Excluded router typo", logs.output[1])
+
+    def test_lost_az(self):
+        router = self.neutron.add_router(self.az2_n1, [self.az1_n1])
+        lost = self.neutron.add_router(self.az1_n1, [self.az1_n2])
+        self.neutron.states[lost, self.az1_n1] = "unknown"
+        self.neutron.agents[self.az1_n1]["alive"] = self.neutron.agents[self.az1_n2]["alive"] = False
+        targets = [self.az2_n1, self.az2_n2]
+        with self.assertLogs("router_distribution", "WARNING") as logs, \
+                self.assertRaisesRegex(DistributionIncomplete, "0 routers failed, 1 were skipped"):
+            self.build([self.az1_n1, self.az1_n2], targets, targets).run_distribution()
+        self.assert_moved(router, {"az2-n1": "active", "az2-n2": "standby"}, outage=0)
+        self.assertEqual(self.neutron.placement(lost), {"az1-n1": "unknown", "az1-n2": "standby"})
+        self.assertIn(f"SKIPPED: router {lost}", logs.output[-1])
+
+    def test_failure_does_not_stop_the_distribution(self):
+        routers = [self.neutron.add_router(self.az1_n1, [self.az1_n2]) for _ in range(3)]
+        self.neutron.broken.add((routers[1], self.az2_n1))
+        with self.assertLogs("router_distribution", "WARNING") as logs, \
+                self.assertRaisesRegex(DistributionIncomplete, "1 routers failed, 0 were skipped and 0 were not"):
+            self.build([self.az1_n1], [self.az2_n1], [self.az1_n2]).run_distribution()
+        self.assert_moved(routers[0], {"az2-n1": "active", "az1-n2": "standby"})
+        self.assert_moved(routers[1], {"az1-n1": "active", "az1-n2": "standby"}, outage=0)
+        self.assert_moved(routers[2], {"az2-n1": "active", "az1-n2": "standby"})
+        self.assertIn(f"FAILED: router {routers[1]}", logs.output[-1])
+        self.assertIn("Current state: az1-n1: active, az1-n2: standby", logs.output[-1])
+
+    def test_too_many_failures(self):
+        routers = [self.neutron.add_router(self.az1_n1, [self.az1_n2]) for _ in range(5)]
+        self.neutron.broken.update((router, self.az2_n1) for router in routers)
+        for max_failures, message in ((2, "2 routers failed, 0 were skipped and 3 were not processed"),
+                                      (0, "5 routers failed, 0 were skipped and 0 were not processed")):
+            with self.subTest(max_failures), self.assertRaisesRegex(DistributionIncomplete, message):
+                self.build([self.az1_n1], [self.az2_n1], [self.az1_n2],
+                           max_failures=max_failures).run_distribution()
+            for router in routers:
+                self.assert_moved(router, {"az1-n1": "active", "az1-n2": "standby"}, outage=0)
+
+    def test_router_deleted_during_the_distribution(self):
+        routers = [self.neutron.add_router(self.az1_n1, [self.az1_n2]) for _ in range(2)]
+        distribution = self.build([self.az1_n1], [self.az2_n1], [self.az1_n2])
+        self.neutron.delete_router(routers[0])
+        distribution.run_distribution()
+        self.assert_moved(routers[1], {"az2-n1": "active", "az1-n2": "standby"})
+
+    def test_stop_request(self):
+        routers = [self.neutron.add_router(self.az1_n1, [self.az1_n2]) for _ in range(3)]
+        distribution = self.build([self.az1_n1], [self.az2_n1], [self.az1_n2])
+
+        def on_request(method, path):
+            if method == "DELETE":
+                distribution.request_stop()
+        self.neutron.on_request = on_request
+        with self.assertRaisesRegex(DistributionIncomplete, "0 routers failed, 0 were skipped and 2 were not"):
+            distribution.run_distribution()
+        # The current router is not left half migrated
+        routers.sort(key=lambda router: self.neutron.active[router] != self.az2_n1)
+        self.assert_moved(routers[0], {"az2-n1": "active", "az1-n2": "standby"})
+        for router in routers[1:]:
+            self.assert_moved(router, {"az1-n1": "active", "az1-n2": "standby"}, outage=0)
+
+    def test_stop_request_with_parallel_migrations(self):
+        routers = [self.neutron.add_router(self.az1_n1, [self.az1_n2]) for _ in range(5)]
+        distribution = self.build([self.az1_n1], [self.az2_n1], [self.az1_n2], parallel=2)
+        self.neutron.on_request = lambda method, path: distribution.request_stop() if method == "DELETE" else None
+        with self.assertRaisesRegex(DistributionIncomplete, "0 routers failed, 0 were skipped and 3 were not"):
+            distribution.run_distribution()
+        self.assertCountEqual([self.neutron.active[router] for router in routers],
+                              [self.az2_n1] * 2 + [self.az1_n1] * 3)
+        for router in routers:
+            self.assertEqual(len(self.neutron.placement(router)), 2)
+
+    def test_abort_with_parallel_migrations(self):
+        routers = [self.neutron.add_router(self.az1_n1, [self.az1_n2]) for _ in range(3)]
+        distribution = self.build([self.az1_n1], [self.az2_n1], [self.az1_n2], parallel=2)
+
+        def on_request(method, path):
+            if method == "DELETE":
+                self.neutron.on_request = lambda method, path: None
+                raise KeyboardInterrupt
+        self.neutron.on_request = on_request
+        with self.assertLogs("router_distribution", "WARNING") as logs, self.assertRaises(KeyboardInterrupt):
+            distribution.run_distribution()
+        # Nothing is written after the abort, neither for the other migration in progress
+        self.assertEqual([method for method, _ in self.neutron.writes], ["POST", "POST", "DELETE"])
+        output = "\n".join(logs.output)
+        self.assertEqual(output.count("(its migration was aborted). "
+                                      "Current state: az1-n1: active, az1-n2: standby, az2-n1: standby"), 2)
+        self.assertEqual(output.count("NOT PROCESSED"), 1)
+        for router in routers:
+            self.assertEqual(self.neutron.active[router], self.az1_n1)
+
+    def test_bug_with_parallel_migrations(self):
+        routers = [self.neutron.add_router(self.az1_n1, [self.az1_n2]) for _ in range(3)]
+        distribution = self.build([self.az1_n1], [self.az2_n1], [self.az1_n2], parallel=2)
+        migrate_router = distribution._router_migrator.migrate_router
+        migrated = []
+
+        async def buggy(router, *args):
+            migrated.append(router)
+            if len(migrated) == 2:
+                await asyncio.sleep(1)
+                raise ValueError("bug")
+            return await migrate_router(router, *args)
+        distribution._router_migrator.migrate_router = buggy
+        with self.assertRaisesRegex(ValueError, "bug"):
+            distribution.run_distribution()
+        # The other migration in progress is not left half done, and no other one starts
+        self.assert_moved(migrated[0], {"az2-n1": "active", "az1-n2": "standby"})
+        self.assertEqual(len(migrated), 2)
+        self.assertEqual(sum(self.neutron.active[router] == self.az1_n1 for router in routers), 2)
+
+    def test_abort(self):
+        router = self.neutron.add_router(self.az1_n1, [self.az1_n2])
+        distribution = self.build([self.az1_n1], [self.az2_n1], [self.az1_n2])
+
+        def on_request(method, path):
+            if method == "POST":
+                self.neutron.on_request = lambda method, path: None
+                raise KeyboardInterrupt
+        self.neutron.on_request = on_request
+        with self.assertLogs("router_distribution", "WARNING") as logs, self.assertRaises(KeyboardInterrupt):
+            distribution.run_distribution()
+        self.assertIn(f"FAILED: router {router} (its migration was aborted)", logs.output[-1])
+
+    def test_final_state_is_checked(self):
+        moved, already_placed, untouched = (
+            self.neutron.add_router(agent, [self.az1_n2]) for agent in (self.az1_n1, self.az2_n1, self.az2_n1))
+        distribution = self.build([self.az1_n1, self.az2_n1], [self.az2_n1], [self.az1_n2])
+
+        def on_request(method, path):
+            # Another failover happens before the final inventory
+            if path == "/v2.0/routers":
+                for router in (moved, already_placed):
+                    self.neutron.states[router, self.az2_n1] = "standby"
+                    self.neutron.states[router, self.az1_n2] = "active"
+        self.neutron.on_request = on_request
+        with self.assertLogs("router_distribution", "WARNING") as logs, \
+                self.assertRaisesRegex(DistributionIncomplete, "2 routers failed"):
+            distribution.run_distribution()
+        output = "\n".join(logs.output)
+        for router in (moved, already_placed):
+            self.assertIn(f"FAILED: router {router} (it's not active on agent {self.az2_n1} at the end). "
+                          "Current state: az1-n2: active, az2-n1: standby", output)
+        self.assertNotIn(untouched, output)
+
+    def test_api_down_at_the_end(self):
+        router = self.neutron.add_router(self.az1_n1, [self.az1_n2])
+        distribution = self.build([self.az1_n1], [self.az2_n1], [self.az1_n2])
+
+        def on_request(method, path):
+            if path.startswith("/v2.0/agents?") and self.neutron.active[router] == self.az2_n1:
+                return requests.exceptions.ConnectionError("down")
+        self.neutron.on_request = on_request
+        distribution.run_distribution()
+        self.assert_moved(router, {"az2-n1": "active", "az1-n2": "standby"})

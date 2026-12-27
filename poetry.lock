@@ -1170,22 +1170,7 @@ filelock = {version = ">=3.24.2,<4", markers = "python_version >= \"3.10\""}
 platformdirs = ">=3.9.1,<5"
 python-discovery = ">=1.6"
 
-[[package]]
-name = "waiting"
-version = "1.5.0"
-description = "Utility for waiting for stuff to happen"
-optional = false
-python-versions = ">=3.8"
-groups = ["main"]
-files = [
-    {file = "waiting-1.5.0-py3-none-any.whl", hash = "sha256:d960631f396d5094c9aee95c658bb79ac432c93efa1ff7b5fb98cb95685f8fc8"},
-    {file = "waiting-1.5.0.tar.gz", hash = "sha256:5e89ca8ae3c540b3f33ee2fd86c3e1a2b0fb728e5b92d57cbd35828f5c31d250"},
-]
-
-[package.extras]
-testing = ["pyforge", "pytest"]
-
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.14"
-content-hash = "34c06d56894afb018af159b436ee693730d1427462c99d335e1882a444f5f48f"
+content-hash = "a72c3ff2fc55cd429807b42f1195f6bdf047e1b7aa6aefb028f002b5d59e598a"

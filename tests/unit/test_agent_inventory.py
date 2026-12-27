@@ -1,16 +1,18 @@
 from unittest import TestCase, mock
 
+import requests
+from fake_neutron import FakeNeutronTestCase
+
 from router_distribution import agent_inventory
-from router_distribution.agent_inventory import L3AgentSnapshot
-from router_distribution.exceptions import L3AgentUnknownState
+from router_distribution.agent_inventory import L3AgentSnapshot, RouterSnapshot
+from router_distribution.exceptions import AgentInventoryError
 
 
 @mock.patch('router_distribution.agent_inventory.Connection')
 @mock.patch('router_distribution.agent_inventory.get_router_usage')
-@mock.patch('router_distribution.agent_inventory.AgentInventory.sort_inventory')
 class TestInitAgentInventory(TestCase):
 
-    def test_init_inventory(self, sort_mock, usage_mock, connection_mock):
+    def test_init_inventory(self, usage_mock, connection_mock):
 
         usage_mock.side_effect = [5, 10, 5, 10, 5, 10, 5, 10, 5]
 
@@ -57,11 +59,15 @@ class TestInitAgentInventory(TestCase):
             router_l3_agent2_mock = mock.MagicMock()
             if i % 2 != 0:
                 router_l3_agent1_mock.id = "11111111-1111-1111-1111-111111111111"
+                router_l3_agent1_mock.host = "host1"
+                router_l3_agent2_mock.host = "host2"
                 router_l3_agent1_mock.ha_state = "active"
                 router_l3_agent2_mock.id = "22222222-2222-2222-2222-222222222222"
                 router_l3_agent2_mock.ha_state = "standby"
             else:
                 router_l3_agent1_mock.id = "33333333-3333-3333-3333-333333333333"
+                router_l3_agent1_mock.host = "host3"
+                router_l3_agent2_mock.host = "host4"
                 router_l3_agent1_mock.ha_state = "active"
                 router_l3_agent2_mock.id = "44444444-4444-4444-4444-444444444444"
                 router_l3_agent2_mock.ha_state = "standby"
@@ -70,22 +76,22 @@ class TestInitAgentInventory(TestCase):
 
         connection_mock.network.agents.return_value = agent_list_mock
         connection_mock.network.routers.return_value = router_list_mock
-        connection_mock.network.routers_hosting_l3_agents.side_effect = router_l3_agent_list_mock
+        connection_mock.network.routers_hosting_l3_agents.side_effect = dict(
+            zip([router.id for router in router_list_mock], router_l3_agent_list_mock, strict=True)).get
 
         router_weights = {"some": "weights"}
         inventory = agent_inventory.AgentInventory(
             connection_mock, router_weights)
 
         connection_mock.network.agents.assert_called_once_with(
-            agent_type="l3 agent")
-        connection_mock.network.routers.assert_called_once_with(is_ha=True)
+            agent_type="L3 agent")
+        connection_mock.network.routers.assert_called_once_with()
 
-        router_l3_agent_calls = [mock.call(router)
+        router_l3_agent_calls = [mock.call(router.id)
                                  for router in router_list_mock]
         connection_mock.network.routers_hosting_l3_agents.assert_has_calls(
-            router_l3_agent_calls)
+            router_l3_agent_calls, any_order=True)
         usage_mock.assert_called_with(router9_mock.id, router_weights)
-        sort_mock.assert_called_once()
 
         target_inventory = {
             agent1_mock.id: L3AgentSnapshot(
@@ -138,30 +144,7 @@ class TestInitAgentInventory(TestCase):
 
         self.assertEqual(inventory._inventory, target_inventory)
 
-    def test_init_inventory_raise_unknown_state(self, _, __, connection_mock):
-
-        agent1_mock = mock.MagicMock()
-        agent1_mock.id = "11111111-1111-1111-1111-111111111111"
-        agent1_mock.host = "host1"
-        agent_list_mock = [agent1_mock]
-
-        router1_mock = mock.MagicMock()
-        router1_mock.id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
-        router_list_mock = [router1_mock]
-
-        router_l3_agent1_mock = mock.MagicMock()
-        router_l3_agent1_mock.id = "11111111-1111-1111-1111-111111111111"
-        router_l3_agent1_mock.ha_state = "unknown"
-        router_l3_agent_list_mock = [router_l3_agent1_mock]
-
-        connection_mock.network.agents.return_value = agent_list_mock
-        connection_mock.network.routers.return_value = router_list_mock
-        connection_mock.network.routers_hosting_l3_agents.return_value = router_l3_agent_list_mock
-
-        with self.assertRaises(L3AgentUnknownState):
-            agent_inventory.AgentInventory(connection_mock)
-
-    def test_inventory_str(self, _, usage_mock, connection_mock):
+    def test_inventory_str(self, usage_mock, connection_mock):
 
         usage_mock.return_value = 5
         agent1_mock = mock.MagicMock()
@@ -191,11 +174,11 @@ class TestInitAgentInventory(TestCase):
 
         self.assertEqual(str(inventory), expected_str)
 
-    def test_get_inventory(self, _, __, connection_mock):
+    def test_get_inventory(self, _, connection_mock):
         inventory = agent_inventory.AgentInventory(connection_mock)
         self.assertEqual(inventory._inventory, inventory.inventory)
 
-    def test_default_router_weights(self, _, __, connection_mock):
+    def test_default_router_weights(self, _, connection_mock):
         inventory = agent_inventory.AgentInventory(connection_mock)
         self.assertEqual(inventory._router_weights, {})
 
@@ -203,8 +186,7 @@ class TestInitAgentInventory(TestCase):
 class TestAgentInventoryOperations(TestCase):
     @mock.patch('router_distribution.agent_inventory.Connection')
     @mock.patch('router_distribution.agent_inventory.get_router_usage')
-    @mock.patch('router_distribution.agent_inventory.AgentInventory.sort_inventory')
-    def setUp(self, sort_mock, usage_mock, connection_mock):
+    def setUp(self, usage_mock, connection_mock):
 
         usage_mock.side_effect = [5, 10, 1, 2, 12, 14, 6, 7, 3]
         agent1_mock = mock.MagicMock()
@@ -250,11 +232,15 @@ class TestAgentInventoryOperations(TestCase):
             router_l3_agent2_mock = mock.MagicMock()
             if i % 2 != 0:
                 router_l3_agent1_mock.id = "11111111-1111-1111-1111-111111111111"
+                router_l3_agent1_mock.host = "host1"
+                router_l3_agent2_mock.host = "host2"
                 router_l3_agent1_mock.ha_state = "active"
                 router_l3_agent2_mock.id = "22222222-2222-2222-2222-222222222222"
                 router_l3_agent2_mock.ha_state = "standby"
             else:
                 router_l3_agent1_mock.id = "33333333-3333-3333-3333-333333333333"
+                router_l3_agent1_mock.host = "host3"
+                router_l3_agent2_mock.host = "host4"
                 router_l3_agent1_mock.ha_state = "active"
                 router_l3_agent2_mock.id = "44444444-4444-4444-4444-444444444444"
                 router_l3_agent2_mock.ha_state = "standby"
@@ -263,7 +249,8 @@ class TestAgentInventoryOperations(TestCase):
 
         connection_mock.network.agents.return_value = agent_list_mock
         connection_mock.network.routers.return_value = router_list_mock
-        connection_mock.network.routers_hosting_l3_agents.side_effect = router_l3_agent_list_mock
+        connection_mock.network.routers_hosting_l3_agents.side_effect = dict(
+            zip([router.id for router in router_list_mock], router_l3_agent_list_mock, strict=True)).get
         self.inventory = agent_inventory.AgentInventory(connection_mock)
         self.target_inventory = {
             agent1_mock.id: L3AgentSnapshot(
@@ -364,14 +351,83 @@ class TestAgentInventoryOperations(TestCase):
             self.target_inventory[agent].standby_routers.append(router)
         self.assertEqual(self.inventory.inventory, self.target_inventory)
 
-    def test_sort_inventory(self):
 
-        for agent in self.inventory.inventory:
-            if self.inventory.inventory[agent].active_routers:
-                self.assertFalse(list(self.inventory.inventory[agent].active_routers.items())
-                                 == list(self.target_inventory[agent].active_routers.items()))
-        self.inventory.sort_inventory()
-        for agent in self.inventory.inventory:
-            if self.inventory.inventory[agent].active_routers:
-                self.assertTrue(list(self.inventory.inventory[agent].active_routers.items())
-                                == list(self.target_inventory[agent].active_routers.items()))
+class TestAgentInventoryFromNeutron(FakeNeutronTestCase):
+
+    def test_ignored_routers(self):
+        self.neutron.add_router(self.az1_n1, ha=False)
+        self.neutron.add_router(self.az1_n1, [self.az2_n1], admin_state_up=False)
+        router = self.neutron.add_router(self.az1_n1, [self.az2_n1])
+        inventory = agent_inventory.AgentInventory(self.conn)
+        self.assertEqual(inventory.routers, {router: RouterSnapshot(
+            self.az1_n1, frozenset([self.az2_n1]), "az1-n1: active, az2-n1: standby")})
+        self.assertEqual(inventory.inventory[self.az1_n1].active_routers, {router: 1})
+
+    def test_unhealthy_routers(self):
+        healthy = self.neutron.add_router(self.az2_n1, [self.az1_n1])
+        no_active = self.neutron.add_router(None, [self.az2_n1, self.az2_n2])
+        lost = self.neutron.add_router(self.az1_n1)
+        self.neutron.states[lost, self.az1_n1] = "unknown"
+        self.neutron.agents[self.az1_n1]["alive"] = False
+        inventory = agent_inventory.AgentInventory(self.conn)
+        self.assertEqual({router: snapshot.active_agent for router, snapshot in inventory.routers.items()},
+                         {healthy: self.az2_n1, no_active: None, lost: None})
+        self.assertEqual(inventory.inventory[self.az1_n1], L3AgentSnapshot(
+            host="az1-n1", standby_routers=[healthy], unknown_routers=[lost], is_usable=False))
+        self.assertIn("(1 routers in unknown state)", str(inventory))
+
+    def test_router_deleted_and_agent_registered_in_the_meantime(self):
+        deleted = self.neutron.add_router(self.az1_n1)
+        router = self.neutron.add_router(self.az1_n1)
+
+        def on_request(method, path):
+            if "l3-agents" in path and deleted in self.neutron.routers:
+                self.neutron.delete_router(deleted)
+                self.neutron.states[router, self.neutron.add_agent("new")] = "standby"
+        self.neutron.on_request = on_request
+        inventory = agent_inventory.AgentInventory(self.conn)
+        self.assertEqual(inventory.routers.keys(), {router})
+        self.assertEqual(inventory.routers[router].description, "az1-n1: active, new: standby")
+
+    def test_refresh_router(self):
+        router = self.neutron.add_router(self.az1_n1, [self.az2_n1])
+        inventory = agent_inventory.AgentInventory(self.conn, {router: 10})
+        self.neutron.states[router, self.az1_n1] = "standby"
+        self.neutron.states[router, self.az2_n1] = "active"
+        inventory.refresh_router(router)
+        self.assertEqual(inventory.inventory[self.az1_n1], L3AgentSnapshot(host="az1-n1", standby_routers=[router]))
+        self.assertEqual(inventory.inventory[self.az2_n1],
+                         L3AgentSnapshot(host="az2-n1", active_routers={router: 10}, usage=10))
+        self.neutron.delete_router(router)
+        inventory.refresh_router(router)
+        self.assertEqual(inventory.routers, {})
+
+    def test_move_router_on_one_of_its_standbys(self):
+        router = self.neutron.add_router(self.az1_n1, [self.az2_n1])
+        inventory = agent_inventory.AgentInventory(self.conn)
+        inventory.move_router(router, self.az2_n1, [self.az1_n1, self.az2_n1])
+        self.assertEqual(inventory.inventory[self.az2_n1].standby_routers, [])
+        self.assertEqual(inventory.inventory[self.az1_n1].standby_routers, [router])
+
+    def test_token_revoked(self):
+        router = self.neutron.add_router(self.az1_n1)
+        for failures, is_loaded in ((1, True), (2, False)):
+            answers = [(401, {})] * failures
+            self.neutron.on_request = lambda method, path, answers=answers: (
+                answers.pop() if "l3-agents" in path and answers else None)
+            with self.subTest(failures):
+                if is_loaded:
+                    self.assertEqual(agent_inventory.AgentInventory(self.conn).routers.keys(), {router})
+                else:
+                    self.assertRaises(AgentInventoryError, agent_inventory.AgentInventory, self.conn)
+
+    def test_openstack_error(self):
+        router = self.neutron.add_router(self.az1_n1)
+        inventory = agent_inventory.AgentInventory(self.conn)
+        for answer in (requests.exceptions.ConnectionError("down"), (403, {})):
+            self.neutron.on_request = lambda method, path, answer=answer: answer
+            with self.subTest(answer):
+                with self.assertRaises(AgentInventoryError):
+                    agent_inventory.AgentInventory(self.conn)
+                with self.assertRaises(AgentInventoryError):
+                    inventory.refresh_router(router)
