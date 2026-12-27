@@ -8,6 +8,7 @@ license = "Apache-2.0"
 
 [tool.poetry.dependencies]
 python = "^3.14"
+keystoneauth1 = "^5.17.0"
 openstacksdk = "^4.20.0"
 waiting = "^1.5.0"
 

@@ -23,14 +23,22 @@ class TestUtils(TestCase):
         self.assertEqual(
             utils.get_router_usage('router999', router_weights), 20)
 
-    def test_uuid_regex_ok(self):
+    def test_uuid_ok(self):
         uuid = "825e21fb-7c45-46de-90c3-be132b369f27"
-        self.assertEqual(utils.uuid_regex_type(uuid), uuid)
+        self.assertEqual(utils.uuid_type(uuid), uuid)
+        self.assertEqual(utils.uuid_type(uuid.upper()), uuid)
 
-    def test_uuid_regex_ko(self):
-        uuid = "toto"
-        with self.assertRaises(ArgumentTypeError):
-            utils.uuid_regex_type(uuid)
+    def test_uuid_ko(self):
+        for uuid in ("toto", "-" * 36, "b48f230d-8e41-4fae-a975-f1b502fe588"):
+            with self.subTest(uuid), self.assertRaises(ArgumentTypeError):
+                utils.uuid_type(uuid)
+
+    def test_non_negative_int(self):
+        self.assertEqual(utils.non_negative_int_type("0"), 0)
+        self.assertEqual(utils.non_negative_int_type("15"), 15)
+        for value in ("-1", "1.5", "toto", ""):
+            with self.subTest(value), self.assertRaises(ArgumentTypeError):
+                utils.non_negative_int_type(value)
 
     def test_mean_usage(self):
         self.assertEqual(utils.get_mean_usage(
@@ -42,7 +50,7 @@ class TestUtils(TestCase):
     def test_load_router_weights(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             path = Path(tmp_dir) / "weights.json"
-            path.write_text(json.dumps({"router1": 10, "router2": 5.5}))
+            path.write_text(json.dumps({"ROUTER1": 10, "router2": 5.5}))
             self.assertEqual(
                 utils.load_router_weights(str(path)),
                 {"router1": 10.0, "router2": 5.5})
@@ -68,6 +76,7 @@ class TestUtils(TestCase):
     def test_load_router_weights_non_numeric_value(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             path = Path(tmp_dir) / "weights.json"
-            path.write_text(json.dumps({"router1": "not-a-number"}))
-            with self.assertRaises(ArgumentTypeError):
-                utils.load_router_weights(str(path))
+            for weight in ("not-a-number", -1, float("nan"), float("inf")):
+                path.write_text(json.dumps({"router1": weight}))
+                with self.subTest(weight), self.assertRaises(ArgumentTypeError):
+                    utils.load_router_weights(str(path))

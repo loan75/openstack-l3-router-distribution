@@ -7,8 +7,8 @@ class TestException(TestCase):
     def setUp(self):
         self.message = "mayday"
 
-    def _do_raise_l3(self, message):
-        raise exceptions.L3AgentUnknownState(message)
+    def _do_raise_invalid_agent(self, message):
+        raise exceptions.InvalidAgentError(message)
 
     def _do_raise_no_target(self, message):
         raise exceptions.NoTargetEvacuationFound(message)
@@ -25,9 +25,9 @@ class TestException(TestCase):
     def _do_raise_no_active_agent_available(self, message):
         raise exceptions.NoActiveAgentAvailable(message)
 
-    def test_l3_agent_unknown_state(self):
-        with self.assertRaises(exceptions.L3AgentUnknownState) as exc:
-            self._do_raise_l3(self.message)
+    def test_invalid_agent_error(self):
+        with self.assertRaises(exceptions.InvalidAgentError) as exc:
+            self._do_raise_invalid_agent(self.message)
         self.assertEqual(exc.exception.args[0], self.message)
 
     def test_no_target_evacuation_found(self):

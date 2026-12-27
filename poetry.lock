@@ -1188,4 +1188,4 @@ testing = ["pyforge", "pytest"]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.14"
-content-hash = "34c06d56894afb018af159b436ee693730d1427462c99d335e1882a444f5f48f"
+content-hash = "bc38e3abe94f7e3befe2030d2ad7507ac6b5d90dd90482737476e675d177e18b"
