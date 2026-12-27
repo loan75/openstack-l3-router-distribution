@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
 
       - name: Run pre-commit hooks
-        run: pipx run pre-commit==4.6.2 run --all-files --show-diff-on-failure
+        run: pipx run pre-commit==4.7.0 run --all-files --show-diff-on-failure
 
   test:
     name: Test (pytest + coverage)
@@ -41,7 +41,7 @@ jobs:
 
       # Must be installed before setup-python, which caches the virtualenv of Poetry
       - name: Install Poetry
-        run: pipx install poetry==2.4.3
+        run: pipx install poetry==2.5.3
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
